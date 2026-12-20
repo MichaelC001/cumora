@@ -1,13 +1,14 @@
 import { create } from 'zustand'
-import { api, ws, type ApiConversation, type ApiMessage } from '@/api/client'
+import { api, ws, type ApiConversation, type ApiMessage, type OpenAsks } from '@/api/client'
 import type { Conversation } from '@/types'
-import { bySidebarOrder, lastMessageFromWs, timeFromIso } from '@/lib/conversationRow'
-import { useApp } from '@/stores/app'
+import { bySidebarOrder, lastMessageFromWs } from '@/lib/conversationRow'
 import { commitIfContextCurrent, useAuth } from '@/stores/auth'
 import { useMessages } from '@/stores/messages'
 import { useParticipants } from '@/stores/participants'
 import { isWindowAttentive } from '@/lib/windowAttention'
-import { isWatchingConversation } from '@/lib/watching'
+import { dropRoom, roomInView, selectedRoom } from '@/app/router'
+import { hiddenFromTranscript } from '@/app/chat/model'
+import { mentions } from '../../shared/mentions'
 
 interface ConversationsState {
   list: Conversation[]
@@ -31,6 +32,7 @@ interface ConversationsState {
   ) => boolean
   /** Clear a row's badge without waiting for the server round trip. */
   markLocallyRead: (conversationId: string) => void
+  setOpenAsks: (conversationId: string, open: OpenAsks) => void
 }
 
 /** Render a system-row JSON payload as a human-readable preview line.
@@ -41,7 +43,10 @@ function renderSystemPreview(
   resolveName: (id: string) => string | null,
 ): string | null {
   try {
-    const p = JSON.parse(raw) as { kind?: string; participantId?: string; actorId?: string; title?: string }
+    const p = JSON.parse(raw) as { kind?: string; participantId?: string; actorId?: string; title?: string; text?: unknown }
+    // An agent's notice, such as a failed turn, reads as its text, as the
+    // transcript draws it (SystemRow).
+    if (p.kind === 'notice' && typeof p.text === 'string') return p.text.slice(0, 100)
     if (p.kind === 'calendar_event') {
       const title = typeof p.title === 'string' && p.title.trim() ? p.title.trim() : 'Calendar event'
       return `Calendar fired: ${title}`
@@ -110,14 +115,9 @@ function previewOf(last: ApiConversation['lastMessage']): string {
       ? `${authorName}: used ${t.name ?? 'tool'}`
       : `used ${t.name ?? 'tool'}`
   }
-  if (last.kind === 'email' && last.email) {
-    // Subject leads — that's how mailbox apps preview a thread. Body
-    // excerpt follows in muted text only when there's room.
-    const arrow = last.email.direction === 'in' ? '↓' : '↑'
-    const subject = last.email.subject || '(no subject)'
-    const snippet = trimmedBody ? ` — ${trimmedBody.slice(0, 60)}` : ''
-    return `${arrow} ${subject}${snippet}`
-  }
+  // A mailbox row names the sender and the subject on lines of their own
+  // (lastEmail), so an email's preview is its text alone.
+  if (last.kind === 'email') return trimmedBody.slice(0, 100)
   if (last.kind === 'system') {
     // System rows ship as JSON bodies — translate to a short
     // human-readable line ("Bram joined the group" / "Scout removed
@@ -161,10 +161,13 @@ function fromApi(c: ApiConversation): Conversation {
     muted: c.muted,
     mutedUntil: c.mutedUntil,
     unread: c.unreadCount > 0 ? c.unreadCount : undefined,
+    unreadMentions: c.unreadMentions > 0 ? c.unreadMentions : undefined,
+    openAsks: c.openAsks > 0 ? c.openAsks : undefined,
+    firstOpenAsk: c.firstOpenAsk ?? undefined,
     lastMessageId: last?.id ?? null,
-    lastAt: timeFromIso(last?.createdAt ?? c.updatedAt),
     lastAtIso: last?.createdAt ?? c.updatedAt,
     preview: previewOf(last),
+    lastEmail: c.lastEmail ?? undefined,
     tag: (c.tag ?? undefined) as Conversation['tag'],
     pulledBy: c.pulledBy ?? undefined,
     projectId: c.projectId,
@@ -178,19 +181,18 @@ function fromApi(c: ApiConversation): Conversation {
  *
  * A conversation can disappear without the viewer acting: the other side of a
  * direct chat was off-boarded, or the viewer was removed by someone else.
- * Without this, the chat pane keeps rendering a thread for a room the user can
- * no longer see, and ChatPane's own `if (!c) return null` only blanks pieces
- * of it. Matches the 404 path in stores/messages.
+ * Without this, the conversation screen keeps showing a room the user can no
+ * longer see. Matches the 404 path in stores/messages.
  */
 function dropSelectionIfGone(conversations: Conversation[]): void {
-  const active = useApp.getState().selectedConversationId
+  const active = selectedRoom()
   if (!active) return
   if (conversations.some((c) => c.id === active)) return
-  useApp.getState().selectConversation(null)
+  dropRoom(active)
 }
 
 function refreshActiveMessagesIfSidebarMoved(conversations: Conversation[]): void {
-  const active = useApp.getState().selectedConversationId
+  const active = selectedRoom()
   if (!active) return
   const activeConvo = conversations.find((c) => c.id === active)
   const lastMessageId = activeConvo?.lastMessageId
@@ -203,20 +205,6 @@ function refreshActiveMessagesIfSidebarMoved(conversations: Conversation[]): voi
   if (cached?.some((m) => m.id === lastMessageId)) return
 
   void messages.reloadConversation(active)
-}
-
-/**
- * "Effective" mute state: server says muted=true, AND any per-row expiry
- * hasn't lapsed since the last list reload. The server already filters
- * expired mutes out, but if the user keeps the app open past the expiry
- * (e.g. muted "for 15 min" and no traffic happens for 20), the local
- * cached row would still claim muted=true. Recompute against `now` so the
- * silence wears off without waiting for the next WS-triggered reload.
- */
-export function isMuted(c: Pick<Conversation, 'muted' | 'mutedUntil'>): boolean {
-  if (!c.muted) return false
-  if (!c.mutedUntil) return true  // muted forever
-  return new Date(c.mutedUntil).getTime() > Date.now()
 }
 
 export const useConversations = create<ConversationsState>((set, get) => ({
@@ -254,25 +242,34 @@ export const useConversations = create<ConversationsState>((set, get) => ({
     // A conversation we've never seen — a group just created, or one we were
     // added to. There is no row to patch, so fall back to a fetch.
     if (!existing) { void get().reload(); return false }
+    if (hiddenFromTranscript(message)) return true
 
     const last = lastMessageFromWs(message)
     // The server counts unread as `author_id <> me AND created_at > last_read`.
     // Mirror the author half here: a message this user sent from the CLI or
     // another device echoes back over WS, and counting it would show a badge
     // that the next reconcile silently takes away again.
-    const mine = message.authorId === useAuth.getState().user?.id
+    const me = useAuth.getState().user?.id
+    const mine = message.authorId === me
     const unread = opts.read
       ? undefined                                    // the user is looking at it
       : mine
         ? existing.unread                            // own message: no change
         : (existing.unread ?? 0) + 1
+    // The server's mention count skips system rows, which are JSON payloads.
+    const mentionsMe = !mine && !!me && message.kind !== 'system' && mentions(message.body, me)
     const next: Conversation = {
       ...existing,
       lastMessageId: last.id,
-      lastAt: timeFromIso(last.createdAt),
       lastAtIso: last.createdAt,
       preview: previewOf(last),
+      // The same fields the list's lastEmail carries; a notice or a membership
+      // line after the mail keeps the row on the mail.
+      lastEmail: message.email ? { authorId: message.authorId, from: message.email.from, to: message.email.to } : existing.lastEmail,
       unread,
+      unreadMentions: opts.read
+        ? undefined
+        : mentionsMe ? (existing.unreadMentions ?? 0) + 1 : existing.unreadMentions,
     }
     const list = get().list.map((c) => (c.id === conversationId ? next : c)).sort(bySidebarOrder)
     set({ list })
@@ -281,8 +278,18 @@ export const useConversations = create<ConversationsState>((set, get) => ({
   },
   markLocallyRead(conversationId) {
     set((s) => ({
-      list: s.list.map((c) => (c.id === conversationId ? { ...c, unread: undefined } : c)),
+      list: s.list.map((c) => (c.id === conversationId ? { ...c, unread: undefined, unreadMentions: undefined } : c)),
     }))
+  },
+  setOpenAsks(conversationId, open) {
+    const { companies, activeCompanyId } = useAuth.getState()
+    const role = companies.find((c) => c.id === activeCompanyId)?.role
+    const decides = role === 'owner' || role === 'admin'
+    const n = (decides ? open.deciders : open.members) || undefined
+    const first = (decides ? open.firstDecider : open.firstMember) ?? undefined
+    const room = get().list.find((c) => c.id === conversationId)
+    if (!room || (room.openAsks === n && room.firstOpenAsk === first)) return
+    set((s) => ({ list: s.list.map((c) => (c.id === conversationId ? { ...c, openAsks: n, firstOpenAsk: first } : c)) }))
   },
 }))
 
@@ -309,18 +316,10 @@ export function bootConversations() {
       // Patch the one row this message touched. The event carries the whole
       // message, so a refetch would only re-derive what we already have —
       // for every conversation in the workspace, on every online client.
-      // Selected is not the same as watched — see lib/watching for the three
-      // ordinary navigations that leave a thread selected but off screen.
-      // App.tsx marks the conversation read the moment watching becomes true
-      // again, so a badge earned this way never sticks once the user is here.
-      const app = useApp.getState()
-      const watching = isWatchingConversation({
-        conversationId: e.conversationId,
-        selectedConversationId: app.selectedConversationId,
-        view: app.view,
-        mobileStack: app.mobileStack,
-        attentive: isWindowAttentive(),
-      })
+      // Selected is not the same as in view (app/router.ts). App.tsx marks
+      // the conversation read the moment it comes into view again, so a badge
+      // earned off screen never sticks once the user is here.
+      const watching = roomInView() === e.conversationId && isWindowAttentive()
       useConversations.getState().applyIncomingMessage(e.conversationId, e.message, { read: watching })
       // Still tell the server the user has seen it, so the badge stays gone
       // across reloads and other devices. Local state is already correct, so
@@ -328,6 +327,10 @@ export function bootConversations() {
       if (watching) {
         void api.markRead(e.conversationId).catch(() => { /* retried on next view */ })
       }
+      return
+    }
+    if (e.type === 'ask.updated') {
+      useConversations.getState().setOpenAsks(e.conversationId, e.open)
       return
     }
     if (e.type === 'group.pulled') {

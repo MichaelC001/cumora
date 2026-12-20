@@ -56,6 +56,12 @@ import { AGENT_NATIVE_FAST_MODE_SQL, agentNativeFastModeChecksum } from './migra
 import { MESSAGE_ATTACHMENTS_SQL, messageAttachmentsChecksum } from './migrations/0012-message-attachments.js'
 import { ATTACHMENT_GRANTS_SQL, attachmentGrantsChecksum } from './migrations/0013-attachment-grants.js'
 import { COMPUTER_UNSANDBOXED_MODE_SQL, computerUnsandboxedModeChecksum } from './migrations/0014-computer-unsandboxed-mode.js'
+import { MERGE_PHONE_PREFERENCE_KEYS_SQL, mergePhonePreferenceKeysChecksum } from './migrations/0015-merge-phone-preference-keys.js'
+import { MESSAGE_ASKS_SQL, messageAsksChecksum } from './migrations/0016-message-asks.js'
+import {
+  ALL_HANDS_PEOPLE_ARCHIVE_SQL, allHandsAgentsOnlyChecksum, moveAllHandsPeople,
+} from './migrations/0017-all-hands-agents-only.js'
+import { COMPUTER_HOST_INFO_SQL, computerHostInfoChecksum } from './migrations/0018-computer-host-info.js'
 
 /** Frozen data backfill embedded in migration 0001. Exported so its behavior
  * can be exercised against PostgreSQL without replaying the whole migration. */
@@ -2662,6 +2668,33 @@ const VERSIONED_MIGRATIONS: readonly VersionedMigration[] = [
     sourceChecksum: computerUnsandboxedModeChecksum(),
     transactional: true,
     up: async (client) => { await client.query(COMPUTER_UNSANDBOXED_MODE_SQL) },
+  },
+  {
+    ...SCHEMA_MIGRATIONS[14],
+    sourceChecksum: mergePhonePreferenceKeysChecksum(),
+    transactional: true,
+    up: async (client) => { await client.query(MERGE_PHONE_PREFERENCE_KEYS_SQL) },
+  },
+  {
+    ...SCHEMA_MIGRATIONS[15],
+    sourceChecksum: messageAsksChecksum(),
+    transactional: true,
+    up: async (client) => { await client.query(MESSAGE_ASKS_SQL) },
+  },
+  {
+    ...SCHEMA_MIGRATIONS[16],
+    sourceChecksum: allHandsAgentsOnlyChecksum(),
+    transactional: true,
+    up: async (client) => {
+      await client.query(ALL_HANDS_PEOPLE_ARCHIVE_SQL)
+      await moveAllHandsPeople(client)
+    },
+  },
+  {
+    ...SCHEMA_MIGRATIONS[17],
+    sourceChecksum: computerHostInfoChecksum(),
+    transactional: true,
+    up: async (client) => { await client.query(COMPUTER_HOST_INFO_SQL) },
   },
 ]
 

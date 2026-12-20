@@ -19,14 +19,27 @@ import {
   resolveMessageAttachments, validateChatUpload,
 } from '../storage.js'
 import { healthPool, pool } from '../db/pool.js'
-import { CH_MESSAGE_NEW, CH_REACTIONS, CH_CONVO_UPDATED, CH_DOCS, CH_TYPING, CH_CALENDAR_EVENTS, CH_BOARDS, CH_STATUS, CH_WORKSPACES, publish } from '../redis.js'
+import { CH_REACTIONS, CH_CONVO_UPDATED, CH_DOCS, CH_TYPING, CH_CALENDAR_EVENTS, CH_BOARDS, CH_STATUS, CH_WORKSPACES, publish } from '../redis.js'
 import { enqueueBroadcast, nudgeRealtimeOutbox, withOutboxTransaction } from '../realtime-outbox.js'
 import { enqueueWorkspaceCleanup, nudgeWorkspaceCleanupWorker } from '../workspace-cleanup.js'
 import { collectDocumentStorageKeys, evictDocumentRoom } from '../documents/rooms.js'
 import { createPoll, castVote, closePoll, PollError } from '../polls.js'
+import {
+  ASK_ROW_COLUMNS, ASK_ROW_JOINS, AskConflict, OPEN_ASK_COUNTS_SQL, answerAsk, dismissAsk, type OpenAskCounts,
+} from '../asks.js'
+import { SecretError, sendSecret } from '../askSecrets.js'
+import {
+  DecisionError, agentRequestStyle, approveAgentChange, asDecisionError, rejectAgentChange, type Decider,
+} from '../agentChanges.js'
+import {
+  HttpError, afterTextMessageCommitted, announceTextMessage, insertTextMessage, lockAuthorAndRoom,
+  askedOrAnsweredBy, type InsertedTextMessage, type TextMessageDraft,
+} from '../messages.js'
+import { CAPPED_LIST_ORDER } from '../calendar.js'
 import { env } from '../env.js'
 import { publicBodyParserError } from '../body-parser-errors.js'
 import { startConvene } from '../agents/convene.js'
+import { listWhispers, WHISPER_MESSAGE_COLUMNS } from '../whispers.js'
 import { ensureDirectConversation } from '../agents/private_chat.js'
 import { fetchImageBytes } from '../agents/image-fetcher.js'
 import { getTriageEconomics, getWakeEconomics } from '../agents/observability.js'
@@ -34,13 +47,12 @@ import { resolveKanbanAssigneeChange, wakeKanbanAgents } from '../agents/kanban-
 import { isBoardDueOn } from '../agents/board-due-date.js'
 import { AgentCreationError, createAgentRecord } from '../agents/create.js'
 import { BUSY_STATUS_LEASE_MS } from '../status.js'
-import { dispatchMessagePush } from '../push.js'
 import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto'
 import {
   deleteSession, authMiddleware, type AuthedRequest,
   audit, createWsTicket, gravatarUrlForEmail,
 } from '../auth.js'
-import { joinAllHands, onboardStarterAgents, seedMemberDms } from '../onboardCompany.js'
+import { announceParticipant, joinAllHands, onboardStarterAgents, seedMemberDms } from '../onboardCompany.js'
 import {
   type Provider, providerEnabled, createState, consumeState, isWebOAuthProvider, WEB_OAUTH_PROVIDERS,
   authorizeUrl, handleCallback, errorUrl, publicSignInError, returnUrlAllowed,
@@ -68,6 +80,9 @@ import {
   findIdempotentCreate, IdempotencyConflictError,
   parseRequestId, requestHash,
 } from '../idempotent-create.js'
+import { mentionPattern } from '../../../shared/mentions.js'
+import { normalizeAttachments, type AttachmentDescriptor } from '../../../shared/attachments.js'
+import { restrictHostInfo, sanitizeHostInfo } from '../../../shared/host-info.js'
 
 /** Re-export so older imports (server/index.ts, agents/cli.ts) keep working
  *  after the storage abstraction moved this constant. */
@@ -109,10 +124,6 @@ api.use((req, res, next) => {
   }
   defaultJsonParser(req, res, next)
 })
-
-class HttpError extends Error {
-  constructor(public status: number, message: string) { super(message) }
-}
 
 function createRequestId(value: unknown): string | null {
   try {
@@ -316,6 +327,14 @@ function requestedDevMode(req: Request): boolean {
   return h === '1' || h === 'true'
 }
 
+async function companyRole(companyId: string, userId: string): Promise<string> {
+  const { rows } = await pool.query<{ role: string }>(
+    `SELECT role FROM company_members WHERE company_id = $1 AND user_id = $2 LIMIT 1`,
+    [companyId, userId],
+  )
+  return rows[0]?.role ?? 'member'
+}
+
 /**
  * Tenant + role gate in one round-trip. Resolves the active company (same
  * header/membership rules as `requireCompany`), then verifies the caller's
@@ -330,11 +349,7 @@ async function requireCompanyRole(
   allowedRoles: ReadonlySet<string> = PRIVILEGED_ROLES,
 ): Promise<{ userId: string; companyId: string; role: string }> {
   const { userId, companyId } = await requireCompany(req)
-  const { rows } = await pool.query<{ role: string }>(
-    `SELECT role FROM company_members WHERE company_id = $1 AND user_id = $2 LIMIT 1`,
-    [companyId, userId],
-  )
-  const role = rows[0]?.role ?? 'member'
+  const role = await companyRole(companyId, userId)
   if (!allowedRoles.has(role)) {
     throw new HttpError(403, 'this action requires an owner or admin of the workspace')
   }
@@ -1135,9 +1150,6 @@ api.post('/companies', async (req, res) => {
         }
       } catch (e) { console.warn('[companies] cloud/starter setup failed', e) }
 
-      try { await joinAllHands({ companyId: id, participantId: me }) }
-      catch (e) { console.warn('[companies] join all-hands failed', e) }
-
       const ip = req.socket.remoteAddress ?? null
       const ua = (req.headers['user-agent'] as string | undefined) ?? null
       await audit({ kind: 'company_create', userId: me, companyId: id, ip, userAgent: ua, detail: { name, slug } })
@@ -1156,9 +1168,17 @@ api.post('/companies', async (req, res) => {
 /* ============== Computers (agent hosts: Cumora Cloud + BYOA) ============== */
 
 // List computers visible in the active company (Cumora Cloud + paired ones).
+// A machine's addresses, account and home go only to owners and admins, the
+// roles that can get a pairing code: a paired computer is often someone's own
+// laptop.
 api.get('/computers', safe(async (req, res) => {
-  const { companyId } = await requireCompany(req)
-  res.json(await listComputers(companyId))
+  const { userId, companyId } = await requireCompany(req)
+  const computers = await listComputers(companyId)
+  if (PRIVILEGED_ROLES.has(await companyRole(companyId, userId))) {
+    res.json(computers)
+    return
+  }
+  res.json(computers.map((c) => (c.host_info ? { ...c, host_info: restrictHostInfo(c.host_info) } : c)))
 }))
 
 // Start pairing a new BYOA computer: returns a persistent token (owner/admin).
@@ -1255,9 +1275,10 @@ api.post('/computers/pair', safe(async (req, res) => {
   const unsandboxed = typeof req.body?.unsandboxed === 'boolean' ? req.body.unsandboxed : undefined
   // Defer the "online" broadcast until AFTER seeding (below): the desktop flips
   // its onboarding gate on that event and immediately reloads its roster, so the
-  // starter team + "Everyone" group must already exist when it fires — otherwise
+  // starter team + their DMs must already exist when it fires — otherwise
   // the user lands on an empty Conversations list that fills in a beat later.
-  const paired = await pairComputer({ code, hostName, engines, detected, blocked: blockedAtPair, version, supervised, unsandboxed, deferBroadcast: true })
+  const host = sanitizeHostInfo(req.body?.host)
+  const paired = await pairComputer({ code, hostName, engines, detected, blocked: blockedAtPair, version, supervised, unsandboxed, host, deferBroadcast: true })
   if (!paired) throw new HttpError(400, 'invalid pairing token')
   // Free-tier BYOA onboarding on pair. The daemon sends the engines list with
   // the user's CHOSEN engine first (`cumora agent computer --pair … --engine X`),
@@ -1473,7 +1494,7 @@ api.post('/computers/heartbeat', safe(async (req, res) => {
   const engines = Array.isArray(req.body?.engines)
     ? (req.body.engines as unknown[]).filter((e): e is string => typeof e === 'string')
     : undefined
-  const detectRequested = await heartbeatComputer(computerId, version, supervised, engines, unsandboxedActive)
+  const detectRequested = await heartbeatComputer(computerId, version, supervised, engines, unsandboxedActive, sanitizeHostInfo(req.body?.host))
   const unsandboxedEnabled = await getComputerUnsandboxedMode(computerId)
   res.json({ ok: true, detectRequested, unsandboxedEnabled })
 }))
@@ -2261,8 +2282,8 @@ api.get('/invitations/:token', safe(async (req, res) => {
  *    2. Inserts a company_members row (idempotent on conflict).
  *    3. Mirrors the human as a participant in the target company.
  *    4. Bumps use_count + last_accepted_at/by.
- *  Then (post-commit, best-effort) joins #all-hands so the new member
- *  gets the visible "X joined" event. Returns the company summary the
+ *  Then (post-commit, best-effort) announces the new member to the
+ *  workspace and seeds their DMs. Returns the company summary the
  *  client adds to the switcher list. */
 api.post('/invitations/:token/accept', safe(async (req, res) => {
   const me = requireAuth(req)
@@ -2389,20 +2410,18 @@ api.post('/invitations/:token/accept', safe(async (req, res) => {
     client.release()
   }
 
-  // Post-commit fan-out. joinAllHands creates the "X joined" system
-  // message + WS broadcast so existing members see the newcomer arrive
-  // in real time.
+  // Post-commit fan-out. announceParticipant sends the WS broadcast so
+  // existing members see the newcomer arrive in real time.
   const { rows: invRow } = await pool.query<{ company_id: string; role: string; invited_by: string }>(
     `SELECT company_id, role, invited_by FROM company_invitations WHERE token_hash = $1`,
     [tokenHash],
   )
   const inv = invRow[0]
   if (inv) {
-    try { await joinAllHands({ companyId: inv.company_id, participantId: me }) }
-    catch (e) { console.warn('[invite] join all-hands failed', e) }
+    await announceParticipant({ companyId: inv.company_id, participantId: me })
     // Seed 1:1 DMs with every existing teammate (agents + humans) so the
     // invitee's sidebar matches the owner's experience — they can click any
-    // colleague directly instead of having to dig through #all-hands.
+    // colleague directly.
     try { await seedMemberDms({ companyId: inv.company_id, memberId: me }) }
     catch (e) { console.warn('[invite] seed member DMs failed', e) }
   }
@@ -3220,8 +3239,8 @@ api.delete('/agents/:id', async (req, res) => {
     `SELECT kind, departed_at FROM participants WHERE id = $1 AND company_id = $2`, [id, tenant],
   )
   if (!existing[0]) { res.status(404).json({ error: 'not found' }); return }
-  if (existing[0].kind !== 'agent') { res.status(400).json({ error: 'cannot off-board non-agent participant' }); return }
-  if (existing[0].departed_at) { res.status(409).json({ error: 'already off-boarded' }); return }
+  if (existing[0].kind !== 'agent') { res.status(400).json({ error: 'only agents can be fired' }); return }
+  if (existing[0].departed_at) { res.status(409).json({ error: 'agent was already fired' }); return }
 
   // Membership rows are the single source of truth for a room's roster, so a
   // participant update alone leaves the agent seated in every group.
@@ -3457,7 +3476,7 @@ api.post('/agents/:id/rehire', async (req, res) => {
   )
   if (!existing[0]) { res.status(404).json({ error: 'not found' }); return }
   if (existing[0].kind !== 'agent') { res.status(400).json({ error: 'cannot rehire non-agent participant' }); return }
-  if (!existing[0].departed_at) { res.status(409).json({ error: 'agent is not off-boarded' }); return }
+  if (!existing[0].departed_at) { res.status(409).json({ error: 'agent is still on the team' }); return }
   await assertCompanyAgentLimit(tenant)
   await withOutboxTransaction(async (client) => {
     await client.query(
@@ -3493,6 +3512,11 @@ api.post('/agents/:id/rehire', async (req, res) => {
  */
 const CONVERSATION_LIST_LIMIT = 500
 
+// LIKE, not a ::jsonb cast: Postgres may evaluate the cast before the author
+// test, and one plain-text body would then fail the whole list.
+const ASK_AGAIN_WAKE = `m.kind = 'system' AND m.author_id = 'calendar' AND m.body LIKE '%"eventKind":"questions"%'`
+const SECRET_SENT_REPLY = `EXISTS (SELECT 1 FROM message_asks sa WHERE sa.answer_message_id = m.id AND sa.kind = 'secret')`
+
 api.get('/conversations', async (req, res) => {
   const { userId: me, companyId: tenant } = await requireCompany(req)
   const { rows } = await pool.query(
@@ -3510,7 +3534,9 @@ api.get('/conversations', async (req, res) => {
         (mu.user_id IS NOT NULL AND (mu.muted_until IS NULL OR mu.muted_until > NOW())) AS muted,
         mu.muted_until AS "mutedUntil",
         last_message.payload AS "lastMessage",
-        COALESCE(unread.n, 0) AS "unreadCount"
+        last_email.payload AS "lastEmail",
+        COALESCE(unread.n, 0) AS "unreadCount",
+        COALESCE(unread.mentions, 0) AS "unreadMentions"
       FROM conversations c
       LEFT JOIN projects p ON p.id = c.project_id
       LEFT JOIN conversation_mutes mu ON mu.conversation_id = c.id AND mu.user_id = $1
@@ -3543,32 +3569,46 @@ api.get('/conversations', async (req, res) => {
             CASE WHEN m.attachment IS NULL THEN '[]'::jsonb
                  ELSE jsonb_build_array(m.attachment) END
           ),
-          'createdAt', m.created_at,
-          -- For email messages, surface the subject + direction so the
-          -- sidebar preview can show "Re: contract draft" instead of a
-          -- raw body excerpt. NULL for non-email messages — the client
-          -- branches on last.kind === 'email'.
-          'email', (
-            SELECT jsonb_build_object(
-              'subject', em.subject,
-              'direction', em.direction,
-              'from', em.from_addr
-            )
-              FROM email_messages em
-             WHERE em.message_id = m.id
-          )
+          'createdAt', m.created_at
         ) AS payload
           FROM messages m
          WHERE m.conversation_id = c.id
+           AND NOT (${ASK_AGAIN_WAKE})
+           AND NOT ${SECRET_SENT_REPLY}
          ORDER BY m.sequence DESC
          LIMIT 1
       ) last_message ON true
+      -- What a mailbox row names: an email thread's latest mail, which an
+      -- agent's failure notice or a membership line may follow.
       LEFT JOIN LATERAL (
-        SELECT COUNT(*)::int AS n
+        SELECT json_build_object(
+          'authorId', m.author_id,
+          'from', em.from_addr,
+          'to', em.to_addrs
+        ) AS payload
+          FROM messages m
+          JOIN email_messages em ON em.message_id = m.id
+         WHERE c.kind = 'email'
+           AND m.conversation_id = c.id
+           AND m.kind = 'email'
+         ORDER BY m.sequence DESC
+         LIMIT 1
+      ) last_email ON true
+      -- Mentions are counted over the rows the unread count already visits.
+      -- System rows are JSON payloads, never shown as text with mentions.
+      -- strpos lets a body without an @ skip the regex, which measured about
+      -- 2x faster over 74,000 unread rows, a third of them TOASTed.
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::int AS n,
+               COUNT(*) FILTER (
+                 WHERE m.kind <> 'system' AND strpos(m.body, '@') > 0 AND m.body ~* $3
+               )::int AS mentions
           FROM messages m
          WHERE m.conversation_id = c.id
            AND m.author_id <> $1
            AND m.created_at > COALESCE(cr.last_read_at, '1970-01-01T00:00:00Z'::timestamptz)
+           AND NOT (${ASK_AGAIN_WAKE})
+           AND NOT ${SECRET_SENT_REPLY}
       ) unread ON true
       WHERE c.company_id = $2
         -- Only conversations the caller is actually in. Without this,
@@ -3602,12 +3642,25 @@ api.get('/conversations', async (req, res) => {
         )
       ORDER BY c.pinned DESC, c.updated_at DESC
       LIMIT ${CONVERSATION_LIST_LIMIT}`,
-    [me, tenant],
+    [me, tenant, mentionPattern(me)],
   )
   if (rows.length === CONVERSATION_LIST_LIMIT) {
     console.warn(`[conversations] ${tenant} hit the ${CONVERSATION_LIST_LIMIT}-row sidebar ceiling; older rows are being withheld`)
   }
-  res.json(rows)
+  if (rows.length === 0) {
+    res.json([])
+    return
+  }
+  const { rows: open } = await pool.query<OpenAskCounts & { conversationId: string; decides: boolean }>(
+    `SELECT o.*, me.role = ANY($2::text[]) AS decides
+       FROM (${OPEN_ASK_COUNTS_SQL}) o
+       JOIN company_members me ON me.company_id = $3 AND me.user_id = $4`,
+    [rows.map((r) => r.id), [...PRIVILEGED_ROLES], tenant, me],
+  )
+  const openAsks = new Map(open.map((o) => [o.conversationId, o.decides
+    ? { openAsks: o.deciders, firstOpenAsk: o.firstDecider }
+    : { openAsks: o.members, firstOpenAsk: o.firstMember }]))
+  res.json(rows.map((r) => ({ ...r, ...(openAsks.get(r.id) ?? { openAsks: 0, firstOpenAsk: null }) })))
 })
 
 /**
@@ -4091,6 +4144,7 @@ api.get('/conversations/:id/messages', async (req, res) => {
               'direction', em.direction,
               'transportStatus', em.transport_status,
               'transportError', em.transport_error,
+              'nextRetryAt', em.next_retry_at,
               'smtpMessageId', em.smtp_message_id,
               'inReplyTo', em.in_reply_to,
               'hasHtml', em.html IS NOT NULL,
@@ -4147,7 +4201,9 @@ api.get('/conversations/:id/messages', async (req, res) => {
               'authorName', COALESCE(qp.name, qu.display_name, qm.author_id),
               'kind', qm.kind,
               'body', LEFT(qm.body, 240),
-              'sequence', qm.sequence
+              'sequence', qm.sequence,
+              'question', ${askedOrAnsweredBy('question', 'qm.id')},
+              'questionKind', ${askedOrAnsweredBy('kind', 'qm.id')}
             )
               FROM messages qm
               LEFT JOIN participants qp ON qp.id = qm.author_id AND qp.company_id = $2
@@ -4155,6 +4211,7 @@ api.get('/conversations/:id/messages', async (req, res) => {
              WHERE qm.id = m.quoted_message_id
                AND qm.conversation_id = m.conversation_id
           ) AS "quoted",
+          ${ASK_ROW_COLUMNS},
           -- Reply count — number of OTHER messages quoting this one. Lets
           -- the bubble render a "N 条回复" affordance to open the thread
           -- drawer without a separate request per message.
@@ -4164,6 +4221,7 @@ api.get('/conversations/:id/messages', async (req, res) => {
              WHERE rm.quoted_message_id = m.id
           ) AS "replyCount"
         FROM messages m
+        ${ASK_ROW_JOINS}
         WHERE m.conversation_id = $1${beforeClause}
         ORDER BY m.sequence DESC
         LIMIT ${limitParam}`,
@@ -4218,6 +4276,100 @@ api.get('/conversations/:id/messages', async (req, res) => {
   }
 })
 
+const ROOM_FILE_KINDS = new Set(['all', 'photos', 'files'])
+
+interface RoomFileRow {
+  messageId: string
+  sequence: number
+  authorId: string
+  createdAt: Date
+  from: string | null
+  files: Array<{ a: Record<string, unknown>; email: boolean; photo: boolean }>
+}
+
+/** A mail's attachment as the chat's attachment descriptor. A truncated one
+ *  keeps its name and has no URL. */
+async function emailRoomFile(a: Record<string, unknown>, photo: boolean): Promise<AttachmentDescriptor> {
+  const mime = String(a.mime)
+  const size = Number(a.size)
+  let url: string | undefined
+  if (typeof a.key === 'string') {
+    try { url = await storage.publicUrl(a.key) }
+    catch (e) { console.warn(`[files] email attachment URL resolve failed for ${a.key}`, e) }
+  }
+  return {
+    name: String(a.name),
+    kind: photo ? 'img' : mime === 'application/pdf' ? 'pdf' : 'file',
+    mime,
+    ...(size > 0 ? { size } : {}),
+    ...(url ? { url } : {}),
+  }
+}
+
+/** A room's files, newest message first: every message that carries a chat
+ *  attachment or a mail attachment, with those files. Pages by message like
+ *  the history (`before` = a sequence, `limit`); `kind=photos` keeps only
+ *  images that have a file to show, `kind=files` everything else. */
+api.get('/conversations/:id/files', safe(async (req, res) => {
+  const id = String(req.params.id)
+  await requireConversationMember(req, id)
+  const kind = String(req.query.kind ?? 'all')
+  if (!ROOM_FILE_KINDS.has(kind)) throw new HttpError(400, 'kind must be photos or files')
+  const rawLimit = Number.parseInt(String(req.query.limit ?? ''), 10)
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, rawLimit)) : 40
+  const rawBefore = Number.parseInt(String(req.query.before ?? ''), 10)
+  const before = Number.isFinite(rawBefore) ? rawBefore : null
+  const { rows } = await pool.query<RoomFileRow>(
+    `SELECT m.id AS "messageId", m.sequence, m.author_id AS "authorId",
+            m.created_at AS "createdAt", em.from_addr AS "from", f.files
+       FROM messages m
+       LEFT JOIN email_messages em ON em.message_id = m.id
+       CROSS JOIN LATERAL (
+         SELECT jsonb_agg(jsonb_build_object('a', x.a, 'email', x.email, 'photo', x.photo) ORDER BY x.ord) AS files
+           FROM (
+             SELECT c.value AS a, false AS email, c.ord,
+                    (c.value->>'kind' = 'img' AND (c.value ? 'url' OR c.value ? 'key')) AS photo
+               FROM jsonb_array_elements(
+                      CASE WHEN jsonb_typeof(m.attachments) = 'array' THEN m.attachments
+                           WHEN m.attachment IS NOT NULL THEN jsonb_build_array(m.attachment)
+                           ELSE '[]'::jsonb END
+                    ) WITH ORDINALITY c(value, ord)
+             UNION ALL
+             SELECT jsonb_build_object(
+                      'name', ea.filename, 'mime', ea.mime_type, 'size', ea.size_bytes,
+                      'key', CASE WHEN ea.truncated THEN NULL ELSE ea.storage_key END
+                    ),
+                    true, 100 + row_number() OVER (ORDER BY ea.created_at, ea.id),
+                    (ea.mime_type LIKE 'image/%' AND ea.storage_key IS NOT NULL AND NOT ea.truncated)
+               FROM email_attachments ea
+              WHERE ea.message_id = m.id
+           ) x
+          WHERE $2 = 'all' OR x.photo = ($2 = 'photos')
+       ) f
+      WHERE m.conversation_id = $1
+        AND (m.attachment IS NOT NULL OR m.kind = 'email')
+        AND f.files IS NOT NULL
+        AND ($3::bigint IS NULL OR m.sequence < $3::bigint)
+      ORDER BY m.sequence DESC
+      LIMIT $4`,
+    [id, kind, before, limit],
+  )
+  const out = await Promise.all(rows.map(async ({ files, ...row }) => {
+    const chat = files.filter((f) => !f.email).map((f) => f.a)
+    let chatFiles: readonly AttachmentDescriptor[] = []
+    if (chat.length > 0) {
+      try { chatFiles = (await freshenMessageAttachments(chat)).attachments }
+      catch (e) {
+        console.warn(`[files] freshenMessageAttachments failed for message ${row.messageId}; falling back to stored URL`, e)
+        chatFiles = normalizeAttachments(chat)
+      }
+    }
+    const mailFiles = await Promise.all(files.filter((f) => f.email).map((f) => emailRoomFile(f.a, f.photo)))
+    return { ...row, files: [...chatFiles, ...mailFiles] }
+  }))
+  res.json(out)
+}))
+
 api.post('/conversations/:id/messages', async (req, res) => {
   const { userId: me, companyId: tenant } = await requireCompany(req)
   const { id } = req.params
@@ -4233,7 +4385,6 @@ api.post('/conversations/:id/messages', async (req, res) => {
     return
   }
   const attachments = resolved.attachments
-  const attachment = attachments[0] ?? null
   // Allow an empty body when at least one attachment is present.
   if (!body && attachments.length === 0) {
     res.status(400).json({ error: 'empty message' })
@@ -4333,138 +4484,26 @@ api.post('/conversations/:id/messages', async (req, res) => {
     }
   }
 
-  let quotedSummary: {
-    id: string; authorId: string; authorName: string; kind: string;
-    body: string; sequence: number
-  } | null = null
-  let resolvedQuotedId: string | null = null
-  const proposedMessageId = `m-${randomUUID()}`
-  let persisted: { id: string; sequence: number } | undefined
-  let insertedNew = false
+  const draft: TextMessageDraft = {
+    conversationId: id, companyId: tenant, authorId: me,
+    body, attachments, quotedMessageId, clientId,
+  }
+  let written: InsertedTextMessage | undefined
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
-    // Final write authorization is transactional. Locking the actor before
-    // the conversation matches membership mutation lock order, so a kick,
-    // offboard, or tenant move either happens before this write (and rejects
-    // it) or after the committed message — never between check and INSERT.
-    const actor = await client.query(
-      `SELECT id FROM participants
-        WHERE id = $1 AND company_id = $2
-          AND kind IN ('agent', 'human') AND departed_at IS NULL
-        FOR SHARE`,
-      [me, tenant],
-    )
-    if (!actor.rowCount) throw new HttpError(403, 'participant is no longer active in this workspace')
-    const currentConversation = await client.query<{ kind: string }>(
-      `SELECT c.kind FROM conversations c
-        WHERE c.id = $1 AND c.company_id = $2
-        FOR UPDATE OF c`,
-      [id, tenant],
-    )
-    if (!currentConversation.rowCount) throw new HttpError(403, 'not a member of this conversation')
-    const currentMembership = await client.query(
-      `SELECT 1 FROM conversation_members
-        WHERE conversation_id = $1 AND company_id = $2 AND participant_id = $3`,
-      [id, tenant, me],
-    )
-    if (!currentMembership.rowCount) throw new HttpError(403, 'not a member of this conversation')
-    if (currentConversation.rows[0].kind === 'email') {
-      throw new HttpError(409, 'conversation changed; retry the email reply')
-    }
-
-    // Prove a quoted target belongs to this same authorized conversation.
-    // Unknown/deleted ids are dropped so the body can still be delivered.
-    if (quotedMessageId) {
-      const { rows: qr } = await client.query<{
-        id: string; author_id: string; author_name: string; kind: string;
-        body: string; sequence: number
-      }>(
-        `SELECT m.id, m.author_id,
-                COALESCE(p.name, u.display_name, m.author_id) AS author_name,
-                m.kind, m.body, m.sequence
-           FROM messages m
-           LEFT JOIN participants p ON p.id = m.author_id AND p.company_id = $3
-           LEFT JOIN users u ON u.id = m.author_id
-          WHERE m.id = $1 AND m.conversation_id = $2`,
-        [quotedMessageId, id, tenant],
-      )
-      if (qr[0]) {
-        resolvedQuotedId = qr[0].id
-        quotedSummary = {
-          id: qr[0].id,
-          authorId: qr[0].author_id,
-          authorName: qr[0].author_name,
-          kind: qr[0].kind,
-          body: qr[0].body.slice(0, 240),
-          sequence: qr[0].sequence,
-        }
-      }
-    }
-
-    // Retrying a message, or sending it twice at the same time, can leave a
-    // sequence gap. Gaps are safe because sequence is ordering-only.
-    const seqResult = await client.query<{ seq: number }>(
-      `INSERT INTO conversation_counters (conversation_id, next_sequence)
-       VALUES ($1, 2)
-       ON CONFLICT (conversation_id) DO UPDATE SET next_sequence = conversation_counters.next_sequence + 1
-       RETURNING next_sequence - 1 AS seq`,
-      [id],
-    )
-    const sequence = seqResult.rows[0]?.seq ?? 1
-    const inserted = await client.query<{ id: string; sequence: number }>(
-      `INSERT INTO messages
-         (id, conversation_id, author_id, kind, body, sequence, attachment, attachments,
-          quoted_message_id, company_id, client_id)
-       VALUES ($1,$2,$3,'text',$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10)
-       ON CONFLICT (conversation_id, author_id, client_id) WHERE client_id IS NOT NULL
-       DO NOTHING
-       RETURNING id, sequence`,
-      [
-        proposedMessageId, id, me, body, sequence,
-        attachment ? JSON.stringify(attachment) : null,
-        JSON.stringify(attachments),
-        resolvedQuotedId, tenant, clientId,
-      ],
-    )
-    persisted = inserted.rows[0] ?? (clientId
-      ? (await client.query<{ id: string; sequence: number }>(
-          `SELECT id, sequence FROM messages
-            WHERE conversation_id = $1 AND author_id = $2 AND client_id = $3`,
-          [id, me, clientId],
-        )).rows[0]
-      : undefined)
-    if (!persisted) throw new Error('message insert returned no row')
-    insertedNew = Boolean(inserted.rows[0])
-    if (insertedNew) {
-      await client.query(
-        `UPDATE conversations SET updated_at = NOW() WHERE id = $1 AND company_id = $2`,
-        [id, tenant],
-      )
-      await enqueueBroadcast(client, CH_MESSAGE_NEW, {
-        type: 'message.new',
-        conversationId: id,
-        companyId: tenant,
-        message: {
-          id: persisted.id, conversationId: id, authorId: me,
-          kind: 'text', body, sequence: persisted.sequence, at: new Date().toISOString(),
-          attachment: attachment ?? undefined,
-          attachments,
-          quotedMessageId: resolvedQuotedId ?? undefined,
-          quoted: quotedSummary ?? undefined,
-          clientId: clientId ?? undefined,
-        },
-      })
-    }
+    await lockAuthorAndRoom(client, draft)
+    written = await insertTextMessage(client, draft)
+    if (written.insertedNew) await announceTextMessage(client, draft, written)
     await client.query('COMMIT')
-    if (insertedNew) nudgeRealtimeOutbox()
+    if (written.insertedNew) nudgeRealtimeOutbox()
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {})
     throw error
   } finally {
     client.release()
   }
-  if (!persisted) throw new Error('message insert returned no row')
+  const { persisted, insertedNew, resolvedQuotedId, quotedSummary } = written
   const messageId = persisted.id
   const persistedSequence = persisted.sequence
   deliveryMessageId = messageId
@@ -4492,24 +4531,7 @@ api.post('/conversations/:id/messages', async (req, res) => {
   // HTTP command completion.
   logDelivery('ws.enqueued')
 
-  // Fan out APNs to recipients who aren't currently looking at the app
-  // (NotificationToasts handles those). Fire-and-forget — push delivery
-  // must never block the HTTP response. The push module soft-disables
-  // when APNs creds aren't configured, so this is safe even in dev.
-  void dispatchMessagePush({
-    conversationId: id,
-    authorId: me,
-    messageId,
-    body,
-    companyId: tenant,
-  })
-
-  // Climate signal: @-mentioned agents feel mildly more affinity / trust
-  // toward the speaker (engagement is positive). Fire-and-forget so we
-  // don't block the response on small writes.
-  void import('../agents/climate.js').then(({ bumpClimateFromMentions }) =>
-    bumpClimateFromMentions({ body, speakerId: me, companyId: tenant }),
-  )
+  afterTextMessageCommitted(draft, messageId)
 
   res.status(202).json({
     id: messageId,
@@ -4594,6 +4616,71 @@ api.post('/polls/:messageId/close', async (req, res) => {
     })
     res.json({ closed: !!event, poll: event?.poll ?? null })
   } catch (e) { pollHttpError(res, e) }
+})
+
+async function sendAskResult(res: Response, result: Promise<unknown>): Promise<void> {
+  try {
+    res.json(await result)
+  } catch (e) {
+    if (!(e instanceof AskConflict)) throw e
+    res.status(e.status).json({ error: e.message, ask: e.ask })
+  }
+}
+
+api.post('/asks/:messageId/answer', async (req, res) => {
+  const { userId, companyId } = await requireCompany(req)
+  await sendAskResult(res, answerAsk({ messageId: req.params.messageId, companyId, personId: userId, input: req.body }))
+})
+
+api.post('/asks/:messageId/dismiss', async (req, res) => {
+  const { userId, companyId } = await requireCompany(req)
+  await sendAskResult(res, dismissAsk({ messageId: req.params.messageId, companyId, personId: userId }))
+})
+
+api.post('/asks/:messageId/secret', async (req, res) => {
+  const { userId, companyId } = await requireCompany(req)
+  try {
+    res.json(await sendSecret({ messageId: req.params.messageId, companyId, personId: userId }, req.body))
+  } catch (e) {
+    if (!(e instanceof SecretError)) throw e
+    res.status(e.status).json(e.body)
+  }
+})
+
+async function requireAskDecider(req: Request & AuthedRequest): Promise<Decider> {
+  const { userId, companyId } = await requireCompany(req).catch((e: unknown) => {
+    throw e instanceof HttpError && e.status === 403 ? new HttpError(404, 'not found') : e
+  })
+  const { rows } = await pool.query<{ role: string }>(
+    `SELECT role FROM company_members WHERE company_id = $1 AND user_id = $2`,
+    [companyId, userId],
+  )
+  if (!PRIVILEGED_ROLES.has(rows[0]?.role ?? 'member')) {
+    throw new DecisionError(403, 'not_decider', 'only a workspace owner or admin can read, approve or reject an agent request')
+  }
+  return { userId, companyId }
+}
+
+async function sendDecision(res: Response, run: () => Promise<unknown>): Promise<void> {
+  try {
+    res.json(await run())
+  } catch (e) {
+    const decision = asDecisionError(e)
+    if (!decision) throw e
+    res.status(decision.status).json(decision.body)
+  }
+}
+
+api.get('/asks/:messageId/request', async (req, res) => {
+  await sendDecision(res, async () => agentRequestStyle(await requireAskDecider(req), req.params.messageId))
+})
+
+api.post('/asks/:messageId/approve', async (req, res) => {
+  await sendDecision(res, async () => approveAgentChange(await requireAskDecider(req), req.params.messageId, req))
+})
+
+api.post('/asks/:messageId/reject', async (req, res) => {
+  await sendDecision(res, async () => rejectAgentChange(await requireAskDecider(req), req.params.messageId, req.body))
 })
 
 /* ============== Email send / reply (human → external & in-tenant) ============
@@ -4694,6 +4781,22 @@ async function resolveHttpRecipient(raw: string, ctx: EmailRecipientResolveCtx):
   if (us[0]) return { addr: us[0].email, name: us[0].display_name }
   return null
 }
+
+/* GET /email/address — the address the viewer's mail leaves from in this
+ * workspace, and where outside mail reaches them. Minted on first read, as
+ * /email/send would. Null when the server has no EMAIL_DOMAIN. */
+api.get('/email/address', async (req, res) => {
+  try {
+    const { userId: me, companyId: tenant } = await requireCompany(req)
+    const { ensureParticipantAddress } = await import('../email.js')
+    const own = await ensureParticipantAddress(me, tenant)
+    res.json({ address: own?.email ?? null })
+  } catch (e) {
+    if (e instanceof HttpError) { res.status(e.status).json({ error: e.message }); return }
+    console.error('[email/address] failed', e)
+    res.status(500).json({ error: e instanceof Error ? e.message : String(e) })
+  }
+})
 
 api.post('/email/send', async (req, res) => {
   try {
@@ -5100,14 +5203,18 @@ api.get('/conversations/:id/messages/:rootId/replies', async (req, res) => {
               'authorName', COALESCE(qp.name, qm.author_id),
               'kind', qm.kind,
               'body', LEFT(qm.body, 240),
-              'sequence', qm.sequence
+              'sequence', qm.sequence,
+              'question', ${askedOrAnsweredBy('question', 'qm.id')},
+              'questionKind', ${askedOrAnsweredBy('kind', 'qm.id')}
             )
               FROM messages qm
               LEFT JOIN participants qp ON qp.id = qm.author_id AND qp.company_id = $3
              WHERE qm.id = m.quoted_message_id
                AND qm.conversation_id = m.conversation_id
-          ) AS "quoted"
+          ) AS "quoted",
+          ${ASK_ROW_COLUMNS}
         FROM messages m
+        ${ASK_ROW_JOINS}
         WHERE m.conversation_id = $1
           AND m.quoted_message_id = $2
         ORDER BY m.sequence ASC`,
@@ -5554,43 +5661,7 @@ api.get('/peek/agent-chats', async (req, res) => {
   // conversation in the workspace, so it's gated to the company owner (not
   // admins, not regular members). requireCompanyRole throws 403 otherwise.
   const { companyId: tenant } = await requireCompanyRole(req, OWNER_ONLY)
-  const { rows } = await pool.query(
-    `SELECT c.id,
-            c.kind,
-            c.title,
-            c.members,
-            (SELECT member.participant_id
-               FROM conversation_members member
-              WHERE member.conversation_id = c.id
-              ORDER BY member.ordinal
-              LIMIT 1) AS "agentA",
-            (SELECT member.participant_id
-               FROM conversation_members member
-              WHERE member.conversation_id = c.id
-              ORDER BY member.ordinal
-              OFFSET 1 LIMIT 1) AS "agentB",
-            c.topic AS about,
-            c.created_at AS "createdAt",
-            c.updated_at AS "updatedAt",
-            (SELECT COUNT(*)::int FROM messages WHERE conversation_id = c.id) AS "msgCount"
-       FROM conversations c
-       WHERE c.company_id = $1
-         AND (SELECT COUNT(*) FROM conversation_members member
-               WHERE member.conversation_id = c.id) >= 2
-         AND NOT EXISTS (
-           SELECT 1
-             FROM conversation_members member
-             LEFT JOIN participants p
-               ON p.id = member.participant_id
-              AND p.company_id = member.company_id
-            WHERE member.conversation_id = c.id
-              AND p.kind IS DISTINCT FROM 'agent'
-         )
-       ORDER BY c.updated_at DESC
-       LIMIT 50`,
-    [tenant],
-  )
-  res.json(rows)
+  res.json(await listWhispers(tenant))
 })
 
 api.get('/peek/agent-chats/:id/messages', async (req, res) => {
@@ -5624,8 +5695,7 @@ api.get('/peek/agent-chats/:id/messages', async (req, res) => {
   )
   if (!w[0] || !w[0].ok) { res.status(404).json({ error: 'not found' }); return }
   const { rows } = await pool.query(
-    `SELECT id, conversation_id AS "conversationId", author_id AS "authorId",
-            kind, body, sequence, tool, created_at AS "createdAt"
+    `SELECT ${WHISPER_MESSAGE_COLUMNS}
        FROM messages
        WHERE conversation_id = $1
        ORDER BY sequence ASC`,
@@ -6858,7 +6928,8 @@ api.get('/calendar/events', async (req, res) => {
     params.push(to)
     sql += ` AND start_at <= $${params.length}`
   }
-  sql += ` ORDER BY start_at ASC LIMIT 1000`
+  sql = `SELECT * FROM (${sql} ORDER BY ${CAPPED_LIST_ORDER} LIMIT 1000) AS listed
+          ORDER BY start_at ASC`
   const { rows } = await pool.query(sql, params)
   res.json({ events: rows.map(rowToCalendarEvent) })
 })

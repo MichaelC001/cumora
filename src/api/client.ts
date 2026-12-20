@@ -1,11 +1,14 @@
 import { getActiveCompanyId, getAuthToken, useAuth } from '@/stores/auth'
 import type { EngineUpdate } from '../../shared/engine-update'
 import type { AttachmentDescriptor } from '../../shared/attachments'
+import type { HostInfo } from '../../shared/host-info'
+import type { AgentRequestStyle } from '../../shared/agentChange'
 import type {
   BoardCardComment, BoardCardLookup, BoardSnapshot, BoardSummary,
   CalendarDispatch, CalendarEvent, CalendarEventKind, CalendarEventStatus,
   CalendarReminderChannel, ComputerKind, ComputerStatus, DetectedEngine,
   EngineDefaultsMap, EngineId, Message, RecurrenceRule, Status,
+  AskPick, PublicAsk,
 } from '@/types'
 
 const DEVTOOLS_KEY = 'cumora.devtools.enabled'
@@ -16,6 +19,15 @@ const SERVER_URL_KEY = 'cumora.serverUrl'
 const DEV_API_TARGET = import.meta.env.DEV
   ? (import.meta.env.VITE_CUMORA_DEV_API_TARGET as string | undefined)?.replace(/\/+$/, '')
   : undefined
+
+/** The build's own server: the origin in use when no override is set. */
+export const BUILD_SERVER_ORIGIN = ((import.meta.env.VITE_CUMORA_API_BASE as string | undefined) ?? '').replace(/\/+$/, '')
+
+/** The runtime override from the sign-in screen's server switch, if any. */
+export function getServerOverride(): string | null {
+  if (typeof localStorage === 'undefined') return null
+  return localStorage.getItem(SERVER_URL_KEY)?.replace(/\/+$/, '') || null
+}
 
 /** Resolve the API base. Three layers, highest priority first:
  *    1. localStorage['cumora.serverUrl'] — runtime override, settable
@@ -31,19 +43,13 @@ const DEV_API_TARGET = import.meta.env.DEV
  *  `/api` suffix — the suffix is added on use, so `http(...)` and the
  *  WS / ws-ticket paths stay consistent. */
 function resolveServerOrigin(): string {
-  if (typeof localStorage !== 'undefined') {
-    const override = localStorage.getItem(SERVER_URL_KEY)
-    if (override) return override.replace(/\/+$/, '')
-  }
-  const baked = import.meta.env.VITE_CUMORA_API_BASE as string | undefined
-  if (baked) return baked.replace(/\/+$/, '')
-  return ''
+  return getServerOverride() ?? BUILD_SERVER_ORIGIN
 }
 
 const SERVER_ORIGIN = resolveServerOrigin()
 const API = `${SERVER_ORIGIN}/api`
 
-/** Public getter for UI surfaces (AuthScreen, Settings). Returns the
+/** Public getter for UI surfaces (the sign-in screen, Settings). Returns the
  *  origin actually in use this session — same value `http()` and the WS
  *  client are built against. Empty string means "relative URLs, going
  *  through the Vite proxy or same-origin." */
@@ -70,7 +76,7 @@ export function setServerOrigin(origin: string | null): void {
   } else {
     localStorage.setItem(SERVER_URL_KEY, origin.trim().replace(/\/+$/, ''))
   }
-  // Auth token is server-scoped — DELETE here so a reload lands on AuthScreen
+  // Auth token is server-scoped — DELETE here so a reload lands on the sign-in screen
   // instead of probing /auth/me against the new origin with a stale token.
   useAuth.getState().clear()
 }
@@ -96,7 +102,7 @@ export function setDevModeEnabled(enabled: boolean): void {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly body?: unknown) {
     super(message)
     this.name = 'ApiError'
   }
@@ -122,26 +128,37 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     // JSON body like `{error: "..."}` on failure. Falls back to a body text
     // snippet if it isn't JSON, then to status only as last resort.
     let detail: string | null = null
+    let body: unknown
     try {
       const text = await res.text()
       if (text) {
         try {
-          const j = JSON.parse(text) as { error?: string; message?: string }
+          body = JSON.parse(text)
+          const j = body as { error?: string; message?: string }
           detail = j.error ?? j.message ?? text.slice(0, 200)
         } catch { detail = text.slice(0, 200) }
       }
     } catch { /* ignore */ }
-    throw new ApiError(detail ? `${detail} (${res.status})` : `${res.status} ${res.statusText}`, res.status)
+    throw new ApiError(detail ? `${detail} (${res.status})` : `${res.status} ${res.statusText}`, res.status, body)
   }
   return res.json() as Promise<T>
 }
 
 export interface ApiMessage extends Message {
   sequence: number
-  createdAt?: string
   /** Older reads and WS frames still carry the singular column value. */
   attachments?: readonly AttachmentDescriptor[]
   reactions?: Array<{ emoji: string; count: number; mine?: boolean; users?: string[] }>
+}
+
+/** A room's open question cards after a change: `members` counts the ones
+ *  every member sees, `deciders` adds the ones only owners and admins decide,
+ *  and each `first` is the message id of the oldest card its count holds. */
+export interface OpenAsks {
+  members: number
+  deciders: number
+  firstMember: string | null
+  firstDecider: string | null
 }
 
 export interface ApiConversation {
@@ -163,6 +180,13 @@ export interface ApiConversation {
   createdAt: string
   updatedAt: string
   unreadCount: number
+  /** The unread messages that @-mention the viewer (`shared/mentions.ts`). */
+  unreadMentions: number
+  /** The room's open question cards the viewer can act on: `ask.updated`'s
+   *  `open.deciders` for owners and admins, `open.members` for everyone else. */
+  openAsks: number
+  /** The message id of the oldest card `openAsks` counts; null when it is 0. */
+  firstOpenAsk: string | null
   lastMessage: {
     id: string
     authorId: string
@@ -171,10 +195,10 @@ export interface ApiConversation {
     tool?: unknown
     attachment?: AttachmentDescriptor | readonly AttachmentDescriptor[] | null
     createdAt: string
-    /** Set when last message is an email — used to render "Re: subject"
-     *  previews in the sidebar instead of the raw body excerpt. */
-    email?: { subject: string; direction: 'in' | 'out'; from: string } | null
   } | null
+  /** An email thread's latest mail, which its mailbox row names. Null in
+   *  other rooms and in a thread with no mail yet. */
+  lastEmail: { authorId: string; from: string; to: string[] } | null
 }
 
 export interface ApiQuotaWindow {
@@ -261,6 +285,9 @@ export interface ApiComputer {
   daemon_outdated?: boolean
   /** Per-engine default model settings. */
   engine_defaults?: EngineDefaultsMap
+  /** The machine as its daemon last described it. The server leaves out the
+   *  account, home and addresses for anyone but owners and admins (`restricted`). */
+  host_info?: HostInfo | null
 }
 
 /** Universal-search response. The backend ranks results inside each bucket;
@@ -342,6 +369,19 @@ export interface ApiAttachment {
   /** Object-storage key, present when the file lives in R2. */
   key?: string
 }
+
+/** A message in a room's file list, with the files it carries that match the asked kind. */
+export interface ApiRoomFiles {
+  messageId: string
+  sequence: number
+  authorId: string
+  createdAt: string
+  /** A mail's From line; its sender may have no participant. */
+  from: string | null
+  files: AttachmentDescriptor[]
+}
+
+export type RoomFileKind = 'all' | 'photos' | 'files'
 
 export interface UploadCapabilities {
   mode: 'local' | 'r2'
@@ -821,6 +861,50 @@ export interface ShippingOverview {
   dueReadbacks: Array<{ id: string; featureId: string; featureTitle: string; readbackDueAt: string; readbackStatus: 'pending' | 'overdue' }>
 }
 
+/** Why the server refused an agent request's approve, reject or request read. */
+export type AgentChangeCode =
+  | 'wrong_kind' | 'too_long' | 'not_decider' | 'not_found' | 'decided'
+  | 'rejected_while_applying' | 'changed' | 'no_computer' | 'gone' | 'editor_refused'
+
+export interface AgentChangeRefusal {
+  code: AgentChangeCode
+  fields: string[]
+}
+
+/** The refusal in an error's body; null when the server sent no code (a dropped connection, a proxy's error page). */
+export function refusalOf(e: unknown): AgentChangeRefusal | null {
+  const body = e instanceof ApiError ? (e.body as Partial<AgentChangeRefusal> | undefined) : undefined
+  return body?.code ? { code: body.code, fields: body.fields ?? [] } : null
+}
+
+/** Why the server refused a secret (`POST /api/asks/:messageId/secret`). */
+export type SecretCode = 'wrong_kind' | 'empty' | 'too_long' | 'not_found' | 'decided' | 'agent_left' | 'secrets_disabled'
+
+/** Every 409 carries the card as it stands. `lost`: the card was closed
+ *  before this call (answered, dismissed or decided first). An agent
+ *  request's 409 also says why (`refusal`): it lost (`decided`,
+ *  `rejected_while_applying`), or nothing was applied and the card is still
+ *  open (`changed`, `no_computer`). */
+export interface AskOutcome {
+  ask: PublicAsk
+  lost: boolean
+  refusal?: AgentChangeRefusal | null
+}
+
+async function askAction(messageId: string, action: 'answer' | 'dismiss' | 'approve' | 'reject' | 'secret', body: unknown): Promise<AskOutcome> {
+  try {
+    const res = await http<{ ask: PublicAsk }>(`/asks/${encodeURIComponent(messageId)}/${action}`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+    return { ask: res.ask, lost: false }
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status !== 409) throw e
+    const { ask } = e.body as { ask: PublicAsk }
+    return { ask, lost: ask.answer !== null || ask.dismissed !== null, refusal: refusalOf(e) }
+  }
+}
+
 export const api = {
   health: () => http<{ ok: boolean; ts: number }>('/health'),
   me: () => http<{ id: string; name: string; kind: string }>('/me'),
@@ -975,7 +1059,7 @@ export const api = {
   previewInvitation: (token: string) =>
     http<ApiInvitationPreview>(`/invitations/${encodeURIComponent(token)}`),
   /** Auth required: redeem an invitation. Joins the caller to the target
-   *  company + adds them as a participant + posts "X joined" to #all-hands.
+   *  company + adds them as a participant + opens their DMs.
    *  Idempotent — calling twice with the same valid token returns
    *  `alreadyMember: true` on the second hit instead of incrementing
    *  use_count. */
@@ -1145,6 +1229,17 @@ export const api = {
       `/conversations/${encodeURIComponent(conversationId)}/messages${q ? `?${q}` : ''}`,
     )
   },
+  /** A room's files, newest message first. Paged by message: `before` is the
+   *  smallest sequence already held, and a page shorter than `limit` is the last. */
+  getRoomFiles: (
+    conversationId: string,
+    opts: { kind: RoomFileKind; before?: number; limit?: number },
+  ) => {
+    const qs = new URLSearchParams({ kind: opts.kind })
+    if (opts.before !== undefined) qs.set('before', String(opts.before))
+    if (opts.limit !== undefined) qs.set('limit', String(opts.limit))
+    return http<ApiRoomFiles[]>(`/conversations/${encodeURIComponent(conversationId)}/files?${qs}`)
+  },
   /** All direct replies to a root message (i.e. messages whose quoted_message_id
    *  equals rootId). Used by the thread drawer. */
   getReplies: (conversationId: string, rootId: string) =>
@@ -1196,6 +1291,13 @@ export const api = {
       `/polls/${encodeURIComponent(messageId)}/close`,
       { method: 'POST' },
     ),
+  answerAsk: (messageId: string, pick: AskPick) => askAction(messageId, 'answer', pick),
+  dismissAsk: (messageId: string) => askAction(messageId, 'dismiss', {}),
+  /** The style lines an agent request changes, for an owner or admin. */
+  requestStyle: (messageId: string) => http<AgentRequestStyle>(`/asks/${encodeURIComponent(messageId)}/request`),
+  approveAsk: (messageId: string) => askAction(messageId, 'approve', {}),
+  rejectAsk: (messageId: string, reason: string) => askAction(messageId, 'reject', { reason }),
+  sendSecret: (messageId: string, value: string) => askAction(messageId, 'secret', { value }),
   /** Send a brand-new email thread. Recipients are addresses or
    *  in-tenant participant ids; the server resolves either. `attachments`
    *  references files already uploaded via `api.uploadFile` (the same
@@ -1214,20 +1316,12 @@ export const api = {
       '/email/send',
       { method: 'POST', body: JSON.stringify(args) },
     ),
-  /** Reply to an existing email message. Headers (subject Re:, In-Reply-To,
-   *  References, recipients) are derived server-side from the original. */
-  replyEmail: (messageId: string, args: {
-    body: string
-    cc?: string[]
-    attachments?: Array<{ key: string; filename: string; mimeType: string; sizeBytes: number }>
-  }) =>
-    http<{ messageId: string; conversationId: string; transportStatus: string; mock?: boolean; error?: string | null }>(
-      `/email/reply/${encodeURIComponent(messageId)}`,
-      { method: 'POST', body: JSON.stringify(args) },
-    ),
-  /** Fetch the server-sanitized HTML body for an email message. Returns
-   *  null when the row has no HTML part (text-only mail) — the renderer
-   *  treats that as "nothing to show" rather than an error. */
+  /** The address the viewer's mail leaves from in the active workspace,
+   *  where outside mail reaches them too. Null when the server has no mail
+   *  domain. */
+  emailAddress: () => http<{ address: string | null }>('/email/address'),
+  /** An email's original HTML, sanitized by the server. Null when the mail
+   *  had no HTML part. */
   fetchEmailHtml: async (messageId: string): Promise<string | null> => {
     const headers: Record<string, string> = {}
     const token = getAuthToken()
@@ -1237,10 +1331,7 @@ export const api = {
     if (getDevModeEnabled()) headers['x-cumora-dev-mode'] = '1'
     const res = await fetch(`${API}/email/${encodeURIComponent(messageId)}/html`, { headers })
     if (res.status === 204) return null
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      throw new Error(text || `${res.status} ${res.statusText}`)
-    }
+    if (!res.ok) throw new ApiError(`${res.status} ${res.statusText}`, res.status)
     return res.text()
   },
   /** Fetch upload-system capabilities. Cached on the client so repeat
@@ -1557,12 +1648,13 @@ export interface CalendarEventInput {
 export type WsEvent =
   | { type: 'hello'; instanceId: string; ts: number }
   | { type: 'message.new'; conversationId: string; message: ApiMessage }
+  | { type: 'whisper.message'; companyId: string; whisper: ApiWhisper; message: ApiWhisperMessage }
   | { type: 'message.delta'; conversationId: string; messageId: string; authorId: string; delta: string; sequence: number; done: boolean }
   | { type: 'typing'; conversationId: string; agentId: string; done: boolean }
   | { type: 'participants.status'; participantId: string; status: Status; statusUpdatedAt?: string }
   | { type: 'participants.avatar'; participantId: string; avatarUrl: string }
   | { type: 'computers.status'; computerId: string; status: ComputerStatus }
-  | { type: 'participants.added'; companyId?: string; conversationId?: string; participant: {
+  | { type: 'participants.added'; companyId?: string; participant: {
       id: string; kind: 'human' | 'agent'; name: string; role: string | null;
       initial: string; avatarBg: string; avatarUrl: string | null;
       status: Status; statusUpdatedAt: string | null;
@@ -1614,6 +1706,13 @@ export type WsEvent =
       poll: import('../types.js').PollPayload
       tallies: import('../types.js').PollTally[]
       actorId: string | null
+    }
+  | {
+      type: 'ask.updated'
+      conversationId: string
+      messageId: string
+      ask: PublicAsk
+      open: OpenAsks
     }
   | {
       type: 'workspace.membership'

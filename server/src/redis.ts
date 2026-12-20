@@ -1,4 +1,5 @@
 import IORedis from 'ioredis'
+import type { AskKind, OpenAskCounts, PublicAsk } from './asks.js'
 import { env } from './env.js'
 
 // When the agent runtime is in http mode (pod talking to a remote
@@ -43,6 +44,7 @@ export const CH_TYPING = 'cumora:typing'
 export const CH_STATUS = 'cumora:status'
 export const CH_REACTIONS = 'cumora:reactions'
 export const CH_POLLS = 'cumora:polls'
+export const CH_ASKS = 'cumora:asks'
 export const CH_GROUP_PULLED = 'cumora:group.pulled'
 export const CH_CONVO_UPDATED = 'cumora:convo.updated'
 export const CH_CONVENE = 'cumora:convene'
@@ -121,7 +123,11 @@ export interface MessageNewEvent extends TenantTagged {
       kind: string
       body: string
       sequence: number
+      question: string | null
+      questionKind: AskKind | null
     }
+    ask?: PublicAsk
+    answersAsk?: { questionId: string; kind: AskKind }
     /** Set when kind === 'email'. Mirrors the EmailFields shape on the
      *  renderer side so a freshly arriving email bubble renders correctly
      *  without waiting for a full /messages refetch. */
@@ -230,12 +236,10 @@ export interface AvatarEvent extends TenantTagged {
   avatarUrl: string
 }
 
-/** Fired when a human accepts an invite (or is otherwise newly mirrored
- *  into a company's `participants`). Existing members upsert their local
- *  byId map so the newcomer shows up in member chips / conversation
- *  rosters without waiting for the 60s background refresher. Also drives
- *  the conversations store to add the new id to the all-hands members
- *  array so the per-row member-count badges update live. */
+/** Fired when a human accepts an invite or an agent is created. Every
+ *  person in the workspace upserts their local byId map so the newcomer
+ *  shows up in member chips / conversation rosters without waiting for
+ *  the 60s background refresher. */
 export interface ParticipantAddedEvent extends TenantTagged {
   type: 'participants.added'
   /** id + display fields needed to render the participant immediately.
@@ -252,10 +256,6 @@ export interface ParticipantAddedEvent extends TenantTagged {
     status: string
     statusUpdatedAt: string | null
   }
-  /** When the join coincided with being added to a specific conversation
-   *  (typically #all-hands), the convo id — so clients can surgically
-   *  patch that convo's members list. */
-  conversationId?: string
 }
 
 export interface ReactionsEvent extends TenantTagged {
@@ -441,12 +441,21 @@ export interface PollUpdatedEvent extends TenantTagged {
   actorId: string | null
 }
 
+export interface AskUpdatedEvent extends TenantTagged {
+  type: 'ask.updated'
+  conversationId: string
+  messageId: string
+  ask: PublicAsk
+  open: OpenAskCounts
+}
+
 export type BroadcastEvent = MessageNewEvent | MessageDeltaEvent | TypingEvent
   | StatusEvent | AvatarEvent | ParticipantAddedEvent | ParticipantRosterChangedEvent | ReactionsEvent
   | GroupPulledEvent | ConversationUpdatedEvent | ConveneEvent
   | BoardEvent | DocIndexEvent | DocUpdateEvent | DocAwarenessEvent | DocMentionEvent | CalendarReminderEvent
   | CalendarEventChangedEvent
   | PollUpdatedEvent
+  | AskUpdatedEvent
   | ComputerStatusEvent
   | WorkspaceMembershipEvent
 

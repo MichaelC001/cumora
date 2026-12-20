@@ -1,36 +1,30 @@
 import { useEffect, useRef, useState } from 'react'
-import { useIsMobile } from '@/lib/utils'
-import { useApp } from '@/stores/app'
 import { isWindowAttentive, subscribeWindowAttention } from '@/lib/windowAttention'
-import { isWatchingConversation } from '@/lib/watching'
 import { useAuth } from '@/stores/auth'
 import { useMessages, bootMessagesStream } from '@/stores/messages'
 import { bootParticipants, useParticipants } from '@/stores/participants'
-import { bootConversations, isMuted, useConversations } from '@/stores/conversations'
-import { bootWhispers, useWhispers } from '@/stores/whispers'
+import { bootConversations, useConversations } from '@/stores/conversations'
+import { isMuted } from '@/lib/conversationRow'
+import { bootWhispers } from '@/stores/whispers'
 import { bootComputers, useComputers } from '@/stores/computers'
-import { Onboarding } from '@/desktop/Onboarding'
 import { usePrefs } from '@/stores/preferences'
 import { api } from '@/api/client'
-import { DesktopApp } from '@/desktop/DesktopApp'
-import { MobileApp } from '@/mobile/MobileApp'
-import { AuthGate } from '@/components/AuthGate'
-import { NotificationToasts } from '@/components/NotificationToasts'
-import { NotificationWindow } from '@/components/NotificationWindow'
-import { ErrorBoundary } from '@/components/ErrorBoundary'
+import { AppShell } from '@/app/AppShell'
+import { Onboarding } from '@/app/Onboarding'
+import { href, navigate, useRoomInView, useSelectedRoom } from '@/app/router'
+import { AdminApp } from '@/app/admin/AdminApp'
+import { AuthGate } from '@/app/auth/AuthGate'
+import { InvitePage } from '@/app/auth/InvitePage'
+import { clearPendingInvite, consumeInviteFromUrl, getPendingInvite } from '@/app/auth/invites'
+import { NoWorkspace } from '@/app/auth/NoWorkspace'
+import { consumeSuspendedFragment, consumeWaitlistFragment, SuspendedScreen, WaitlistScreen } from '@/app/auth/Verdicts'
+import { WebShell } from '@/app/auth/WebShell'
+import { NotificationToasts } from '@/app/notify/Toasts'
+import { NotificationWindow } from '@/app/notify/NotificationWindow'
+import { ErrorBoundary } from '@/app/ErrorBoundary'
 import { isNotificationWindow, isWebAppHost } from '@/lib/runtime'
-import { WebShell } from '@/web/WebShell'
-import {
-  InviteAcceptScreen, consumeInviteFromUrl,
-  getPendingInvite, clearPendingInvite,
-} from '@/components/InviteAcceptScreen'
-import { UpdateBanner, UpdaterDialog } from '@/components/UpdaterDialog'
-import { AdminApp } from '@/admin/AdminApp'
-import { WaitlistConfirmedScreen, consumeWaitlistFragment } from '@/admin/WaitlistConfirmedScreen'
-import { SuspendedScreen, consumeSuspendedFragment } from '@/admin/SuspendedScreen'
-import { NoWorkspaceScreen } from '@/components/NoWorkspaceScreen'
+import { UpdateBanner, UpdaterDialog } from '@/app/updater'
 import { WorkspaceSessionBridge } from '@/components/WorkspaceSessionBridge'
-import '@/admin/admin.css'
 
 /** True iff this browser tab is for the admin panel. On prod the
  *  hostname is admin.cumora.ai; in localhost dev the path prefix
@@ -44,9 +38,7 @@ function isAdminContext(): boolean {
 }
 
 function AuthedApp() {
-  const isMobile = useIsMobile()
-  const convoId = useApp((s) => s.selectedConversationId)
-  const view = useApp((s) => s.view)
+  const convoId = useSelectedRoom()
   // Free tier is BYOA-only: gate the app behind pairing a computer until one
   // exists. The gate clears automatically when a non-cloud computer comes
   // online (WS computers.status → store → re-render). Wait for the computers
@@ -96,7 +88,7 @@ function AuthedApp() {
   useEffect(() => {
     if (forceOnboarding && ownComputerCount > baselineRef.current) {
       setForceOnboarding(false)
-      useApp.getState().setView('agents')
+      navigate(href({ section: 'agents' }), { replace: true })
     }
   }, [forceOnboarding, ownComputerCount])
   // When real onboarding completes (a computer connected → the gate flips
@@ -105,13 +97,13 @@ function AuthedApp() {
   useEffect(() => {
     if (wasOnboarding.current && !needsOnboarding) {
       // Onboarding just completed: the pair flow seeded the starter team +
-      // "Everyone" group server-side (and only broadcasts the computer online
+      // their DMs server-side (and only broadcasts the computer online
       // once that's done). Pull both lists in now so the Conversations/Agents
       // views are populated immediately, instead of waiting for WS events to
       // trickle in and leaving the user staring at an empty list.
       void useParticipants.getState().load()
       void useConversations.getState().reload()
-      useApp.getState().setView('agents')
+      navigate(href({ section: 'agents' }), { replace: true })
     }
     wasOnboarding.current = needsOnboarding
   }, [needsOnboarding])
@@ -135,16 +127,12 @@ function AuthedApp() {
 
   // Attention is a live value: the window can go behind another app at any
   // moment, and the read decision has to follow it.
-  const mobileStack = useApp((s) => s.mobileStack)
+  const inView = useRoomInView()
+  const inViewExists = useConversations((s) =>
+    inView ? s.list.some((c) => c.id === inView) : false,
+  )
   const [attentive, setAttentive] = useState(() => isWindowAttentive())
   useEffect(() => subscribeWindowAttention(setAttentive), [])
-  const watching = convoId != null && isWatchingConversation({
-    conversationId: convoId,
-    selectedConversationId: convoId,
-    view,
-    mobileStack,
-    attentive,
-  })
 
   // Lazy-load messages when a conversation is selected. Loading is not reading:
   // this still runs while the thread is off screen, so coming back is instant.
@@ -155,25 +143,21 @@ function AuthedApp() {
 
   // Mark read exactly when the user starts watching — by any route: selecting
   // the conversation, returning to the conversations view, swiping back to the
-  // chat screen, or bringing the window to the front. Keying this on `watching`
-  // rather than on `convoId` is what keeps a badge earned off screen from
+  // chat screen, opening an email thread in Mail, or bringing the window to
+  // the front. Keying this on the room in view (router `inView`) rather than
+  // on the selected room is what keeps a badge earned off screen from
   // sticking once the user is actually looking at the messages.
   //
   // Clear the badge locally, then persist. The server response tells us nothing
   // the client doesn't already know, so refetching the whole list to learn that
   // one count went to zero is pure waste.
   useEffect(() => {
-    if (!convoId || !selectedConvoExists || !watching) return
-    useConversations.getState().markLocallyRead(convoId)
-    void api.markRead(convoId).catch(() => { /* swallow */ })
-  }, [convoId, selectedConvoExists, watching])
+    if (!inView || !inViewExists || !attentive) return
+    useConversations.getState().markLocallyRead(inView)
+    void api.markRead(inView).catch(() => { /* swallow */ })
+  }, [inView, inViewExists, attentive])
 
-  // Lazy-refresh whisper list when entering whispers view
-  useEffect(() => {
-    if (view === 'whispers') useWhispers.getState().loadList()
-  }, [view])
-
-  // Cross-component "open updater" channel — MeView's "Check for
+  // Cross-component "open updater" channel — Settings' "Check for
   // updates" button posts this event to ask AuthedApp to open the
   // dialog without prop-drilling.
   useEffect(() => {
@@ -184,7 +168,7 @@ function AuthedApp() {
 
   return (
     <>
-      {(needsOnboarding || forceOnboarding) ? <Onboarding /> : (isMobile ? <MobileApp /> : <DesktopApp />)}
+      {(needsOnboarding || forceOnboarding) ? <Onboarding /> : <AppShell />}
       {/* In-app message toasts (window-blur / different-convo only) —
           rendered at the AuthedApp level so they share auth context and
           unmount cleanly on sign-out. */}
@@ -249,7 +233,7 @@ function MainApp() {
   })
 
   if (waitlist) {
-    return <WaitlistConfirmedScreen email={waitlist.email} />
+    return <WaitlistScreen email={waitlist.email} />
   }
 
   if (suspended) {
@@ -271,7 +255,7 @@ function MainApp() {
 
   if (inviteToken) {
     const screen = (
-      <InviteAcceptScreen
+      <InvitePage
         token={inviteToken}
         onDone={() => { clearPendingInvite(); setInviteToken(null) }}
       />
@@ -300,7 +284,7 @@ function MainApp() {
       <ErrorBoundary>
         <WorkspaceSessionBridge />
         {userId && !companyId
-          ? <NoWorkspaceScreen />
+          ? <NoWorkspace />
           : <AuthedApp key={`${userId ?? 'anon'}::${companyId ?? 'none'}`} />}
       </ErrorBoundary>
     </AuthGate>

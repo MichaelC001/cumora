@@ -12,7 +12,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { ApiMessage } from '../src/api/client'
 import type { Conversation } from '../src/types'
-import { bySidebarOrder, lastMessageFromWs, timeFromIso } from '../src/lib/conversationRow'
+import { bySidebarOrder, lastMessageFromWs } from '../src/lib/conversationRow'
 
 function wsMessage(over: Partial<ApiMessage> = {}): ApiMessage {
   return {
@@ -38,7 +38,6 @@ function row(over: Partial<Conversation> = {}): Conversation {
     muted: false,
     mutedUntil: null,
     lastMessageId: null,
-    lastAt: '',
     lastAtIso: '2026-03-01T09:00:00.000Z',
     preview: '',
     projectId: null,
@@ -59,31 +58,6 @@ describe('WS payload → last-message shape', () => {
   it('prefers an explicit createdAt when the payload carries both', () => {
     const last = lastMessageFromWs(wsMessage({ createdAt: '2026-03-01T11:00:00.000Z' }))
     assert.equal(last.createdAt, '2026-03-01T11:00:00.000Z')
-  })
-
-  it('carries the email envelope through, so the preview reads as a subject', () => {
-    const last = lastMessageFromWs(wsMessage({
-      kind: 'email',
-      email: {
-        subject: 'Re: contract draft',
-        direction: 'in',
-        from: 'ada@example.com',
-        to: [],
-        cc: [],
-        transportStatus: 'received',
-      },
-    } as Partial<ApiMessage>))
-    assert.deepEqual(last.email, {
-      subject: 'Re: contract draft',
-      direction: 'in',
-      from: 'ada@example.com',
-    })
-  })
-
-  it('null, not undefined, when the message is not an email', () => {
-    // The row renderer branches on `last.email` being present; the fetch path
-    // produces SQL NULL here, so the patch must not produce `undefined`.
-    assert.equal(lastMessageFromWs(wsMessage()).email, null)
   })
 
   it('keeps the attachment descriptor the preview renders a 📎 from', () => {
@@ -115,20 +89,5 @@ describe('sidebar order after a patch', () => {
     const empty = row({ id: 'g-empty', lastAtIso: undefined })
     const withMessage = row({ id: 'g-msg', lastAtIso: '2026-03-01T10:00:00.000Z' })
     assert.deepEqual([empty, withMessage].sort(bySidebarOrder).map((c) => c.id), ['g-msg', 'g-empty'])
-  })
-})
-
-describe('sidebar timestamp', () => {
-  it('is empty for a row with no timestamp at all', () => {
-    assert.equal(timeFromIso(undefined), '')
-  })
-
-  it('shows a clock for today and a date for last week', () => {
-    const today = new Date()
-    today.setHours(14, 5, 0, 0)
-    assert.equal(timeFromIso(today.toISOString()), '14:05')
-
-    const lastWeek = new Date(today.getTime() - 7 * 86400e3)
-    assert.equal(timeFromIso(lastWeek.toISOString()), `${lastWeek.getMonth() + 1}/${lastWeek.getDate()}`)
   })
 })

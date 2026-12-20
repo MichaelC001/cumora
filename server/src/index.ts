@@ -16,7 +16,7 @@ import { redis } from './redis.js'
 import { startScanner } from './agents/scanner.js'
 import { startScheduler } from './agents/scheduler.js'
 import { startIdleScheduler } from './agents/idle.js'
-import { backfillStarterAgents, backfillHumanGravatars, backfillStarterAvatars } from './onboardCompany.js'
+import { backfillStarterAgents, backfillHumanGravatars, backfillStarterAvatars, sweepAllHandsPeople } from './onboardCompany.js'
 import { backfillMemoryEmbeddings } from './agents/embeddings.js'
 import { startStaleAgentRunSweeper } from './agents/observability.js'
 import { sweepOfflineComputers } from './agents/computer/registry.js'
@@ -31,6 +31,7 @@ import { startEmailGcWorker, stopEmailGcWorker } from './email-gc.js'
 import { startDbGcWorker, stopDbGcWorker } from './db-gc.js'
 import { startCalendarScheduler, stopCalendarScheduler } from './calendar.js'
 import { startPollExpirationSweeper, stopPollExpirationSweeper } from './polls.js'
+import { startAskAgainSweeper, stopAskAgainSweeper } from './askAgain.js'
 import { startLlmRollupRefresher, stopLlmRollupRefresher } from './agents/llm-rollup.js'
 import { startTrialSweepWorker, stopTrialSweepWorker } from './trial-sweep.js'
 import { seedAdmins } from './admin.js'
@@ -321,6 +322,8 @@ async function main() {
   // bails idempotently.
   startPollExpirationSweeper(env.POLL_SWEEP_INTERVAL_MS)
 
+  startAskAgainSweeper()
+
   // Observability pre-aggregation refresher — keeps llm_calls_rollup current
   // so the admin Observability page reads ~30k hourly buckets (~230ms) instead
   // of scanning the whole 470k-row llm_calls table 6× per load (5-25s). First
@@ -392,6 +395,16 @@ async function main() {
     console.log('[boot] computer offline sweeper running every 30s')
   }
 
+  {
+    const sweep = (): void => {
+      void sweepAllHandsPeople().catch((e) =>
+        console.warn('[onboard] Everyone sweep failed', e instanceof Error ? e.message : e))
+    }
+    setImmediate(sweep)
+    setInterval(sweep, 5 * 60_000).unref()
+    console.log('[boot] Everyone sweeper running every 5min')
+  }
+
   // Graceful shutdown. Close sockets with a going-away frame, stop the
   // workers that keep using the pool, then give Postgres ten seconds.
   // server.close() waits for every open connection, and a daemon never ends
@@ -405,6 +418,7 @@ async function main() {
     stopDbGcWorker()
     stopCalendarScheduler()
     stopPollExpirationSweeper()
+    stopAskAgainSweeper()
     stopLlmRollupRefresher()
     stopTrialSweepWorker()
     for (const socket of wss.clients) {
