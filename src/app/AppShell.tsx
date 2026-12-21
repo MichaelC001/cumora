@@ -1,7 +1,8 @@
 /**
  * The app shell. App.tsx mounts this once the user is signed in; data, auth
  * and WebSocket boot still happen in App.tsx. On a desktop it draws the title
- * strip and the section rail around the screens; on a phone, PhoneShell.tsx
+ * strip, the section rail and the status bar (StatusBar.tsx) around the
+ * screens; on a phone, PhoneShell.tsx
  * draws the screens under the tab bar (TabBar.tsx).
  */
 import { lazy, Suspense, useEffect, useLayoutEffect } from 'react'
@@ -9,7 +10,6 @@ import { lazy, Suspense, useEffect, useLayoutEffect } from 'react'
 // their stylesheets have always come before ui.css, which wins the ties.
 import { ChatsLayout } from './chat/ChatsLayout'
 import { Compose, MailSection } from './sections/mail'
-import { AgentsSection } from './sections/agents'
 import { BoardsSection } from './sections/boards'
 import { CalendarSection } from './sections/calendar'
 import { ConveneSection } from './sections/convene'
@@ -19,23 +19,17 @@ import { SettingsDialog } from './sections/me'
 import { PhoneShell } from './PhoneShell'
 import { initPushNotifications } from '@/lib/push'
 import { useIsMobile } from '@/lib/utils'
-import { useT, type MessageKey } from '@/lib/i18n'
-import { useAppearanceStore, type Appearance } from '@/lib/theme'
 import { useConversations } from '@/stores/conversations'
 import { useDevtools } from '@/stores/devtools'
 import './document'
-import { forgetRoom, href, layoutHref, linkClick, ME_SHEET, navigate, useRoute, useSelectedRoom, useShellRoute, type Section } from './router'
-import { unreadBadge, useIsOwner, useMailUnread, useUnreadTotal } from './shellState'
-import { Menu, Spinner, TooltipLayer, useMenu, useTooltip } from './ui/primitives'
+import { forgetRoom, href, isKnownAppPath, layoutHref, ME_SHEET, navigate, useRoute, useShellRoute, withRoute, type Section } from './router'
+import { Spinner, TooltipLayer } from './ui/primitives'
 import { Palette } from './chat/Palette'
-import { openSettings } from './MeAvatar'
-import { useWorkspaceMenu } from './WorkspaceMenu'
+import { Rail } from './Rail'
+import { StatusBar } from './StatusBar'
 import { useRecentRooms, visitRoom } from './chat/recentStore'
 import { bindPressHaptics } from './haptics'
 import { ownTitleBar, TitleStrip } from './TitleStrip'
-import {
-  IAgents, IBoard, ICalendar, IChat, ICheck, IDoc, IMail, IMonitor, IMoon, IObserve, IShip, ISun, IWhisper,
-} from './ui/icons'
 import 'glisse/styles.css'
 import './styles/shell.css'
 import './styles/chat.css'
@@ -46,6 +40,7 @@ export function AppShell() {
   useShellRoute(phone)
   useSettingsUrl(phone)
   useLayoutUrl(phone)
+  useUnknownPathGuard()
   useGoneRoomGuard()
   useRoomSectionUrl()
   useRecentVisits()
@@ -90,6 +85,14 @@ function useLayoutUrl(phone: boolean): void {
   useLayoutEffect(() => {
     if (to) navigate(to, { replace: true })
   }, [to])
+}
+
+/** Any path whose leading segment does not name a section replaces the URL with Chats. */
+function useUnknownPathGuard(): void {
+  const route = useRoute()
+  useLayoutEffect(() => {
+    if (!isKnownAppPath(location.pathname)) navigate(withRoute(route, { section: 'chats', id: null }), { replace: true })
+  }, [route])
 }
 
 /** Marks the page `data-input="pointer"` after a click or a tap, until Tab or
@@ -163,7 +166,6 @@ function DesktopScreen({ section }: { section: Section }) {
   switch (section) {
     case 'chats': return <ChatsLayout />
     case 'mail': return <MailSection stack={false} />
-    case 'agents': return <AgentsSection stack={false} />
     case 'boards': return <BoardsSection stack={false} />
     case 'calendar': return <CalendarSection stack={false} />
     case 'docs': return <DocsSection />
@@ -184,129 +186,7 @@ function DesktopShell() {
         <Rail />
         <main className="nx-main"><DesktopScreen section={section} /></main>
       </div>
+      <StatusBar />
     </div>
-  )
-}
-
-interface NavItem { section: Section; label: MessageKey; icon: JSX.Element }
-
-const NAV: NavItem[] = [
-  { section: 'chats', label: 'nav.chats', icon: <IChat /> },
-  { section: 'mail', label: 'nav.mail', icon: <IMail /> },
-  { section: 'whispers', label: 'nav.whispers', icon: <IWhisper /> },
-  { section: 'shipping', label: 'nav.ship', icon: <IShip /> },
-  { section: 'observability', label: 'nav.observe', icon: <IObserve /> },
-  { section: 'boards', label: 'nav.boards', icon: <IBoard /> },
-  { section: 'calendar', label: 'nav.calendar', icon: <ICalendar /> },
-  { section: 'docs', label: 'nav.docs', icon: <IDoc /> },
-  { section: 'agents', label: 'nav.agents', icon: <IAgents /> },
-]
-
-/** Whispers are for the workspace owner (the server gates them), observability
- *  for workspaces with devtools on. */
-function useNav(): NavItem[] {
-  const owner = useIsOwner()
-  const devtools = useDevtools((s) => s.enabled)
-  return NAV.filter((n) => (n.section !== 'whispers' || owner) && (n.section !== 'observability' || devtools))
-}
-
-function Rail() {
-  const t = useT()
-  const nav = useNav()
-  const route = useRoute()
-  return (
-    <nav className="nx-rail" aria-label={t('nav.sections')}>
-      <WorkspaceButton />
-      <div className="nx-rail__items">
-        {nav.map((item) => <RailLink key={item.section} item={item} active={route.section === item.section} />)}
-      </div>
-      <AppearanceButton />
-    </nav>
-  )
-}
-
-function RailLink({ item, active }: { item: NavItem; active: boolean }) {
-  const t = useT()
-  const tip = useTooltip(t(item.label))
-  const chats = useUnreadTotal()
-  const mail = useMailUnread()
-  const unread = item.section === 'chats' ? chats : item.section === 'mail' ? mail : 0
-  // Coming back to chats reopens the room that was open.
-  const room = useSelectedRoom()
-  return (
-    <a
-      href={href({ section: item.section, id: item.section === 'chats' ? room : null })}
-      onClick={linkClick}
-      className="nx-rail__item"
-      data-haptic
-      aria-current={active ? 'page' : undefined}
-      aria-label={t(item.label)}
-      {...tip}
-    >
-      {item.icon}
-      {unread > 0 && <span className="nx-badge nx-rail__badge">{unreadBadge(unread)}</span>}
-    </a>
-  )
-}
-
-function WorkspaceButton() {
-  const t = useT()
-  const workspace = useWorkspaceMenu(() => openSettings('workspace'))
-  const tip = useTooltip(workspace.active?.name ?? t('nav.workspace'), 'below')
-  return (
-    <>
-      <button
-        type="button"
-        className="nx-rail__ws"
-        aria-label={t('nav.workspace')}
-        aria-haspopup="menu"
-        onClick={(e) => workspace.toggleFrom(e.currentTarget)}
-        {...tip}
-      >
-        {(workspace.active?.name ?? '·').slice(0, 1).toUpperCase()}
-      </button>
-      {workspace.layer}
-    </>
-  )
-}
-
-/** System / Light / Dark, one click from anywhere on a desktop. */
-function AppearanceButton() {
-  const t = useT()
-  const appearance = useAppearanceStore((s) => s.appearance)
-  const setAppearance = useAppearanceStore((s) => s.setAppearance)
-  const menu = useMenu()
-  const tip = useTooltip(t('common.appearance'))
-  const icon = appearance === 'dark' ? <IMoon /> : appearance === 'light' ? <ISun /> : <IMonitor />
-  const option = (key: Appearance, label: MessageKey, glyph: JSX.Element) => ({
-    key,
-    label: t(label),
-    icon: appearance === key ? <ICheck /> : glyph,
-    onSelect: () => setAppearance(key),
-  })
-  return (
-    <>
-      <button
-        type="button"
-        className="nx-rail__item"
-        aria-label={t('common.appearance')}
-        aria-haspopup="menu"
-        onClick={(e) => menu.toggleFrom(e.currentTarget)}
-        {...tip}
-      >
-        {icon}
-      </button>
-      <Menu
-        open={menu.open}
-        anchor={menu.anchor}
-        onClose={menu.close}
-        entries={[
-          { label: t('common.appearance') },
-          option('system', 'common.appearance.system', <IMonitor />),
-          option('light', 'common.appearance.light', <ISun />),
-          option('dark', 'common.appearance.dark', <IMoon />),
-        ]}
-      />
-    </>
   )
 }

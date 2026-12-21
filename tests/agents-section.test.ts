@@ -1,15 +1,15 @@
 /**
- * The Agents section's rules that no screen shows going wrong: who lands in
- * which filter, which engine an agent runs, which 1:1 room Message opens, and
- * which requests a save sends. A save that sends the model pins in the wrong
- * request clears them when the move fails, and one that skips the move drops
- * an engine switch on the same computer.
+ * Agent roster helpers and editor rules: fired agents sorting, engine
+ * resolution, which 1:1 room Message opens, and which requests a save sends. A
+ * save that sends the model pins in the wrong request clears them when the move
+ * fails, and one that skips the move drops an engine switch on the same
+ * computer.
  */
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
 import {
-  agentsFor, agentState, directRoomWith, engineOf, INHERIT_ENGINE, initialEngineChoice, parseFilter, savePlan, teamOf, type AgentForm,
+  agentState, defaultModelLabelOf, departedAgentsOf, directRoomWith, engineOf, INHERIT_ENGINE, initialEngineChoice, isFormDirty, modelLabelOf, savePlan, type AgentForm,
 } from '../src/app/sections/agents/model'
 import type { Computer, Conversation, Participant } from '../src/types'
 
@@ -27,35 +27,23 @@ const form = (extra: Partial<AgentForm> = {}): AgentForm => ({
   model: '', fastModel: '', nativeFastMode: false, providerProfile: '', engineChoice: INHERIT_ENGINE, computerId: 'cloud', ...extra,
 })
 
-describe('team and filters', () => {
-  const team = teamOf([
-    person('zed', { status: 'working' }),
-    person('amy', { status: 'waiting' }),
-    person('rex', { status: 'working', computerId: 'vps' }),
-    person('old', { departedAt: '2026-01-01T00:00:00Z' }),
-    person('older', { departedAt: '2025-01-01T00:00:00Z' }),
-    person('me', { kind: 'human' }),
-    person('ann', { kind: 'human' }),
-    person('gone', { kind: 'human', departedAt: '2026-01-01T00:00:00Z' }),
-  ], hosts, 'me')
-
-  it('groups agents by name and counts waiting as busy but an offline computer as idle', () => {
-    assert.deepEqual(team.agents.map((p) => p.id), ['amy', 'rex', 'zed'])
-    assert.deepEqual([...team.busy].sort(), ['amy', 'zed'])
-    assert.equal(agentState(team.agents[1], hosts.vps), 'offline')
-    assert.deepEqual(agentsFor(team, 'working').map((p) => p.id), ['amy', 'zed'])
-    assert.deepEqual(agentsFor(team, 'idle').map((p) => p.id), ['rex'])
+describe('departed agents and state', () => {
+  it('lists only fired agents newest first, tie-breaking by name, excluding active agents and departed humans', () => {
+    const fired = departedAgentsOf([
+      person('active', { status: 'working' }),
+      person('older', { name: 'Alpha', departedAt: '2025-01-01T00:00:00Z' }),
+      person('same-b', { name: 'Zeta', departedAt: '2026-06-01T12:00:00Z' }),
+      person('same-a', { name: 'Beta', departedAt: '2026-06-01T12:00:00Z' }),
+      person('newest', { name: 'Nova', departedAt: '2026-12-01T09:30:00Z' }),
+      person('human-gone', { kind: 'human', departedAt: '2026-12-10T00:00:00Z' }),
+      person('human-live', { kind: 'human' }),
+    ])
+    assert.deepEqual(fired.map((p) => p.id), ['newest', 'same-a', 'same-b', 'older'])
   })
 
-  it('lists former agents newest first and leaves out the viewer and departed people', () => {
-    assert.deepEqual(agentsFor(team, 'departed').map((p) => p.id), ['old', 'older'])
-    assert.deepEqual(team.humans.map((p) => p.id), ['ann'])
-  })
-
-  it('reads an unknown filter as All', () => {
-    assert.equal(parseFilter('nope'), 'all')
-    assert.equal(parseFilter(null), 'all')
-    assert.equal(parseFilter('departed'), 'departed')
+  it('reports offline when an active agent runs on an offline computer and departed once fired', () => {
+    assert.equal(agentState(person('rex', { status: 'working', computerId: 'vps' }), hosts.vps), 'offline')
+    assert.equal(agentState(person('old', { status: 'working', departedAt: '2026-01-01T00:00:00Z' }), hosts.mbp), 'departed')
   })
 })
 
@@ -96,6 +84,39 @@ describe('engine', () => {
   it('pins Claude Code for a provider profile', () => {
     assert.deepEqual(engineOf(person('a', { computerId: 'mbp', engine: 'codex', providerProfile: 'p1' }), hosts.mbp), { id: 'claude', inherited: false })
     assert.equal(initialEngineChoice(person('a', { computerId: 'mbp', providerProfile: 'p1' }), hosts.mbp), 'claude')
+  })
+
+  it('resolves display labels for pinned and inherited models from a reported catalog', () => {
+    const reportedHost = computer('mbp', {
+      engineDefaults: { claude: { model: 'opus[1m]' } },
+      detectedEngines: [{
+        id: 'claude',
+        bin: 'claude',
+        path: '/usr/local/bin/claude',
+        modelCatalog: {
+          models: [
+            { id: 'opus', label: 'Opus 5.5', resolvedModel: 'claude-opus-5-5', recommendedFor: ['big'] },
+            { id: 'haiku', label: 'Haiku 5.5', resolvedModel: 'claude-haiku-5-5', recommendedFor: ['small'] },
+          ],
+          defaultModel: 'opus',
+          defaultFastModel: 'haiku',
+          supportsCustom: true,
+          fastModelScope: 'agent',
+          source: 'protocol',
+          trustedModels: true,
+        },
+        providerProfiles: [{ id: 'p1', label: 'Work', model: 'work/big', fastModel: 'work/small' }],
+      }],
+    })
+    const plain = person('a', { computerId: 'mbp', engine: 'claude' })
+    assert.equal(modelLabelOf(plain, reportedHost, 'claude', 'opus'), 'Opus 5.5')
+    assert.equal(modelLabelOf(plain, reportedHost, 'claude', 'opus[1m]'), 'Opus 5.5 (1M context)')
+    assert.equal(modelLabelOf(plain, reportedHost, 'claude', 'haiku'), 'Haiku 5.5')
+    assert.equal(defaultModelLabelOf(plain, reportedHost, 'claude'), 'Opus 5.5 (1M context)')
+    // Provider profile models stay in the profile's own namespace.
+    const profiled = person('b', { computerId: 'mbp', engine: 'claude', providerProfile: 'p1' })
+    assert.equal(modelLabelOf(profiled, reportedHost, 'claude', 'opus'), 'opus')
+    assert.equal(defaultModelLabelOf(profiled, reportedHost, 'claude'), 'work/big')
   })
 })
 
@@ -150,5 +171,70 @@ describe('save', () => {
     assert.equal(plan.assign?.providerProfile, 'p1')
     assert.equal(plan.assign?.engine, 'claude')
     assert.equal(plan.update.avatarUrl, null)
+  })
+})
+
+describe('inline edit dirty detection', () => {
+  it('stays clean when form matches an existing agent and detects edits on every field', () => {
+    const agent = person('nova', {
+      name: 'Nova',
+      role: 'Product Manager',
+      systemPrompt: 'You ship products.',
+      bio: 'Sharp prioritization.',
+      avatarBg: '#FFB088',
+      avatarUrl: 'https://example.test/nova.png',
+      computerId: 'mbp',
+      engine: 'claude',
+      providerProfile: '',
+      model: 'opus',
+      fastModel: 'haiku',
+      nativeFastMode: true,
+    })
+    const baseline = form({
+      name: 'Nova',
+      role: 'Product Manager',
+      systemPrompt: 'You ship products.',
+      bio: 'Sharp prioritization.',
+      avatarBg: '#FFB088',
+      avatarUrl: 'https://example.test/nova.png',
+      computerId: 'mbp',
+      engineChoice: INHERIT_ENGINE,
+      providerProfile: '',
+      model: 'opus',
+      fastModel: 'haiku',
+      nativeFastMode: true,
+    })
+    assert.equal(isFormDirty(agent, baseline, hosts, 'cloud'), false)
+    const mutations: Array<Partial<AgentForm>> = [
+      { name: 'Nova 2' },
+      { role: 'PM' },
+      { systemPrompt: 'You ship faster.' },
+      { bio: 'Clear prioritization.' },
+      { avatarBg: '#7C5CFF' },
+      { avatarUrl: null },
+      { computerId: 'vps' },
+      { engineChoice: 'codex' },
+      { providerProfile: 'p1' },
+      { model: 'sonnet' },
+      { fastModel: '' },
+      { nativeFastMode: false },
+    ]
+    for (const patch of mutations) {
+      assert.equal(isFormDirty(agent, { ...baseline, ...patch }, hosts, 'cloud'), true, JSON.stringify(patch))
+    }
+  })
+
+  it('tracks cloud defaults without false dirty state and checks blank create drafts', () => {
+    const cloudAgent = person('saga', { name: 'Saga', systemPrompt: 'You write.', avatarBg: '#FFB088' })
+    assert.equal(isFormDirty(cloudAgent, form(), hosts, 'cloud'), false)
+    assert.equal(isFormDirty(null, form({ name: '   ', systemPrompt: '' }), hosts, 'cloud'), false)
+    assert.equal(isFormDirty(null, form({ name: 'Herald', systemPrompt: '' }), hosts, 'cloud'), true)
+  })
+
+  it('keeps agent profile and inline editing free of dialogs and Agents-section dialog routes', async () => {
+    const profileSource = await readFile(new URL('../src/app/sections/agents/Profile.tsx', import.meta.url), 'utf8')
+    const editorSource = await readFile(new URL('../src/app/sections/agents/Editor.tsx', import.meta.url), 'utf8')
+    assert.doesNotMatch(profileSource, /dialogHref|OffboardDialog|ConfirmDialog|<Dialog\b/)
+    assert.doesNotMatch(editorSource, /ConfirmDialog|<Dialog\b/)
   })
 })

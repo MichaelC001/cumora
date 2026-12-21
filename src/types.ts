@@ -16,6 +16,7 @@ export interface EngineModelOption {
   id: string
   label: string
   description?: string | null
+  resolvedModel?: string | null
   recommendedFor?: Array<'big' | 'small'>
   supportsFastMode?: boolean
   /** Explicit capability claim from the paired daemon. Missing is unknown. */
@@ -25,6 +26,7 @@ export interface EngineModelOption {
 export interface EngineModelCatalog {
   models: EngineModelOption[]
   defaultModel: string | null
+  defaultModelLabel?: string | null
   defaultFastModel: string | null
   prefersLocalDefault?: boolean
   supportsCustom: boolean
@@ -86,6 +88,12 @@ export interface Computer {
   /** Requested host-wide compatibility mode and the live daemon mode. */
   unsandboxedEnabled?: boolean
   unsandboxedActive?: boolean
+  /** Requested host-wide sandboxed internet override and the live daemon mode. */
+  networkEnabled?: boolean
+  networkActive?: boolean
+  /** Optional per-computer coding session timeouts in seconds (null = defaults). */
+  codingIdleTimeoutSec?: number | null
+  codingMaxRuntimeSec?: number | null
   /** Newest published daemon version (for the upgrade banner). */
   latestDaemonVersion?: string | null
   /** True when the daemon is behind the latest version → show the upgrade banner. */

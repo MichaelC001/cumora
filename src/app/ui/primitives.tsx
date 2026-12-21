@@ -67,6 +67,7 @@ function layerRoot(): HTMLElement {
 }
 
 export function Portal({ children }: { children: ReactNode }) {
+  if (typeof document === 'undefined') return null
   return createPortal(children, layerRoot())
 }
 
@@ -215,6 +216,7 @@ export function Switch({ checked, onChange, label, disabled }: {
 export interface MenuItem {
   key: string
   label: string
+  lang?: string
   icon?: ReactNode
   /** Quiet text or a badge at the end of the row (a count, a time, a live tag). */
   detail?: ReactNode
@@ -232,11 +234,17 @@ export type MenuEntry = MenuItem | 'sep' | { label: string }
 /** The key of the row that leaves a submenu. */
 const BACK = '__back'
 
-export interface MenuAnchor { x: number; y: number; align?: 'start' | 'end' }
+export interface MenuAnchor {
+  x: number
+  y: number
+  align?: 'start' | 'end'
+  /** Where a menu that has no room below its trigger ends, above the trigger. */
+  above?: number
+}
 
 export function anchorFrom(el: Element, align: 'start' | 'end' = 'start'): MenuAnchor {
   const r = el.getBoundingClientRect()
-  return { x: align === 'end' ? r.right : r.left, y: r.bottom + 4, align }
+  return { x: align === 'end' ? r.right : r.left, y: r.bottom + 4, above: r.top - 4, align }
 }
 
 /** A right-click while a menu is open never brings up the browser's own menu
@@ -287,17 +295,19 @@ export function Menu({ open, anchor, entries, onClose, header }: {
   useLayoutEffect(() => {
     if (!open || coarse || !anchor || !ref.current) return
     // Clamp into the viewport and flip above the anchor when there is no room.
-    const r = ref.current.getBoundingClientRect()
-    let left = anchor.align === 'end' ? anchor.x - r.width : anchor.x
-    left = Math.max(8, Math.min(left, window.innerWidth - r.width - 8))
+    // The offset sizes leave out the entrance's 0.96 scale, which
+    // getBoundingClientRect includes.
+    const { offsetWidth: width, offsetHeight: height } = ref.current
+    let left = anchor.align === 'end' ? anchor.x - width : anchor.x
+    left = Math.max(8, Math.min(left, window.innerWidth - width - 8))
     let top = anchor.y
     let origin = anchor.align === 'end' ? 'top right' : 'top left'
-    if (top + r.height > window.innerHeight - 8) {
-      top = Math.max(8, anchor.y - r.height - 12)
+    if (top + height > window.innerHeight - 8) {
+      top = Math.max(8, (anchor.above ?? anchor.y - 12) - height)
       origin = anchor.align === 'end' ? 'bottom right' : 'bottom left'
     }
     setPos({ left, top, origin })
-  }, [open, coarse, anchor, page])
+  }, [open, coarse, anchor, page, shown.length])
 
   useEffect(() => {
     if (!open) { setPos(null); setHi(-1); setPage(null); return }
@@ -306,9 +316,10 @@ export function Menu({ open, anchor, entries, onClose, header }: {
         e.preventDefault()
         if (page) { setPage(null); setHi(-1) } else onClose()
       }
-      if (e.key === 'ArrowDown') { e.preventDefault(); setHi((i) => (i + 1) % items.length) }
-      if (e.key === 'ArrowUp') { e.preventDefault(); setHi((i) => (i - 1 + items.length) % items.length) }
-      if (e.key === 'Enter' && hi >= 0 && items[hi]) { e.preventDefault(); activate(items[hi]) }
+      if (e.key === 'ArrowDown' && items.length > 0) { e.preventDefault(); setHi((i) => (i + 1) % items.length) }
+      if (e.key === 'ArrowUp' && items.length > 0) { e.preventDefault(); setHi((i) => (i - 1 + items.length) % items.length) }
+      const focusedHeaderButton = document.activeElement instanceof HTMLButtonElement && document.activeElement.getAttribute('role') !== 'menuitem'
+      if (e.key === 'Enter' && !focusedHeaderButton && hi >= 0 && items[hi]) { e.preventDefault(); activate(items[hi]) }
       const hit = shortcutItem(items, e)
       if (hit) { e.preventDefault(); activate(hit) }
     }
@@ -335,7 +346,7 @@ export function Menu({ open, anchor, entries, onClose, header }: {
         onClick={() => activate(e)}
       >
         {e.icon}
-        <span className="nx-menu__text">{e.label}</span>
+        <span className="nx-menu__text" lang={e.lang}>{e.label}</span>
         {e.detail && <span className="nx-menu__detail">{e.detail}</span>}
         {e.shortcut && !coarse && <Kbd>{e.shortcut}</Kbd>}
         {e.submenu && <IChevronRight className="nx-menu__more" />}
