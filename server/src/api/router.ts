@@ -15,7 +15,7 @@ import type { PoolClient } from 'pg'
 import {
   storage, UPLOAD_DIR, normalizeStorageKey,
   storageKeyFromPublicUrl, messageAttachmentStorageKey,
-  CHAT_ATTACHMENT_MIME_POLICY, freshenMessageAttachments,
+  CHAT_ATTACHMENT_MIME_POLICY,
   resolveMessageAttachments, validateChatUpload,
 } from '../storage.js'
 import { healthPool, pool } from '../db/pool.js'
@@ -25,7 +25,7 @@ import { enqueueWorkspaceCleanup, nudgeWorkspaceCleanupWorker } from '../workspa
 import { collectDocumentStorageKeys, evictDocumentRoom } from '../documents/rooms.js'
 import { createPoll, castVote, closePoll, PollError } from '../polls.js'
 import {
-  ASK_ROW_COLUMNS, ASK_ROW_JOINS, AskConflict, OPEN_ASK_COUNTS_SQL, answerAsk, dismissAsk, type OpenAskCounts,
+  ASK_ROW_COLUMNS, ASK_ROW_JOINS, AskConflict, OPEN_ASK_COUNTS_SQL, answerAsk, dismissAsk, openCards, openCounts, type OpenAskCounts,
 } from '../asks.js'
 import { SecretError, sendSecret } from '../askSecrets.js'
 import {
@@ -79,9 +79,10 @@ import {
   publicGithubAuthJob, reportGithubAuthJob, startGithubAuthJob,
 } from '../agents/computer/github-auth-jobs.js'
 import { companyTier } from '../tier.js'
-import { registerCodingRoutes } from '../coding.js'
+import { CODING_APPROVAL_REJECT, registerCodingRoutes } from '../coding.js'
 import { createShippingRouter } from './shipping-router.js'
 import { grantAttachment, hasAttachmentGrant, isGrantableAttachmentKey } from '../attachments/grants.js'
+import { refreshMessageAttachments } from '../attachments/refresh.js'
 import {
   findIdempotentCreate, IdempotencyConflictError,
   parseRequestId, requestHash,
@@ -1764,7 +1765,7 @@ interface InvitationPreview {
  *  the accept page can show the company name + inviter to logged-out users.
  *  Pass `viewerUserId` and `viewerEmailLower` for richer status (wrong_email,
  *  already_member). */
-async function loadInvitation(args: {
+export async function loadInvitation(args: {
   token: string
   viewerUserId?: string | null
   viewerEmailLower?: string | null
@@ -2241,6 +2242,8 @@ api.delete('/companies/:id', safe(async (req, res) => {
   res.json({ ok: true, nextCompanyId })
 }))
 
+export const INVITE_BASE_URL = (env.INVITE_BASE_URL || env.AUTH_DONE_URL).replace(/\/+$/, '')
+
 /** Build the public-facing accept URL for an invite — always an https web
  *  origin (e.g. https://app.cumora.ai/invite/<token>). The web bundle hosted
  *  there has its API origin baked in at build time (VITE_CUMORA_API_BASE), so
@@ -2250,8 +2253,7 @@ api.delete('/companies/:id', safe(async (req, res) => {
  *  API server is tied to exactly one web origin, so an `?api=` query param
  *  would be redundant. */
 function buildInviteUrl(token: string): string {
-  const base = (env.INVITE_BASE_URL || env.AUTH_DONE_URL).replace(/\/+$/, '')
-  return `${base}/invite/${encodeURIComponent(token)}`
+  return `${INVITE_BASE_URL}/invite/${encodeURIComponent(token)}`
 }
 
 /** List invitations for a company. Owners / admins only. Returns the
@@ -3866,9 +3868,9 @@ api.get('/conversations', async (req, res) => {
     [rows.map((r) => r.id), [...PRIVILEGED_ROLES], tenant, me],
   )
   const openAsks = new Map(open.map((o) => [o.conversationId, o.decides
-    ? { openAsks: o.deciders, firstOpenAsk: o.firstDecider }
-    : { openAsks: o.members, firstOpenAsk: o.firstMember }]))
-  res.json(rows.map((r) => ({ ...r, ...(openAsks.get(r.id) ?? { openAsks: 0, firstOpenAsk: null }) })))
+    ? { openAsks: o.deciders, openRequests: o.deciders - o.members, firstOpenAsk: o.firstDecider, openAskTimes: o.deciderTimes }
+    : { openAsks: o.members, openRequests: 0, firstOpenAsk: o.firstMember, openAskTimes: o.memberTimes }]))
+  res.json(rows.map((r) => ({ ...r, ...(openAsks.get(r.id) ?? { openAsks: 0, openRequests: 0, firstOpenAsk: null, openAskTimes: [] }) })))
 })
 
 /**
@@ -4283,6 +4285,13 @@ api.post('/conversations/:id/read', async (req, res) => {
   res.json({ ok: true })
 })
 
+/** SQL for the storage key of a mail attachment `ea`: NULL when its workspace
+ *  does not hold the file, which the client shows as a file without a link. */
+const MAIL_FILE_KEY = `(
+  SELECT g.storage_key FROM attachment_grants g
+   WHERE g.storage_key = ea.storage_key AND g.company_id = ea.company_id AND g.status = 'active'
+)`
+
 api.get('/conversations/:id/messages', async (req, res) => {
   const { id } = req.params
   try {
@@ -4363,7 +4372,7 @@ api.get('/conversations/:id/messages', async (req, res) => {
                     'filename', ea.filename,
                     'mimeType', ea.mime_type,
                     'sizeBytes', ea.size_bytes,
-                    'storageKey', ea.storage_key,
+                    'storageKey', ${MAIL_FILE_KEY},
                     'truncated', ea.truncated
                   ) ORDER BY ea.created_at)
                    FROM email_attachments ea
@@ -4438,25 +4447,7 @@ api.get('/conversations/:id/messages', async (req, res) => {
     // Pulled DESC for the LIMIT to land on the *newest* `limit` rows; flip
     // back to ASC so the renderer's append-only assumptions still hold.
     rows.reverse()
-    // Re-sign every persisted attachment URL with a fresh expiry so
-    // historical messages don't break after the original signature's TTL.
-    // No-op for attachments without a stored `key` (legacy local mode).
-    //
-    // A storage-backend hiccup on ONE row used to 500 the whole list —
-    // wrap each refresh so a single bad attachment falls back to its
-    // stored (possibly stale) URL instead of bringing down the response.
-    for (const row of rows) {
-      const stored = row.attachments ?? row.attachment
-      if (!stored) continue
-      try {
-        Object.assign(row, await freshenMessageAttachments(stored))
-      } catch (e) {
-        console.warn(
-          `[messages] freshenMessageAttachments failed for message ${row.id} in ${id}; ` +
-          `falling back to stored URL`, e,
-        )
-      }
-    }
+    await refreshMessageAttachments(pool, rows)
     // Email attachments: same idea, different shape. The SQL JOIN returns
     // each attachment with its storage_key; resolve a fresh public URL so
     // the client can <a href=…> straight away. Truncated entries (worker
@@ -4545,10 +4536,10 @@ api.get('/conversations/:id/files', safe(async (req, res) => {
              UNION ALL
              SELECT jsonb_build_object(
                       'name', ea.filename, 'mime', ea.mime_type, 'size', ea.size_bytes,
-                      'key', CASE WHEN ea.truncated THEN NULL ELSE ea.storage_key END
+                      'key', CASE WHEN ea.truncated THEN NULL ELSE ${MAIL_FILE_KEY} END
                     ),
                     true, 100 + row_number() OVER (ORDER BY ea.created_at, ea.id),
-                    (ea.mime_type LIKE 'image/%' AND ea.storage_key IS NOT NULL AND NOT ea.truncated)
+                    (ea.mime_type LIKE 'image/%' AND ${MAIL_FILE_KEY} IS NOT NULL AND NOT ea.truncated)
                FROM email_attachments ea
               WHERE ea.message_id = m.id
            ) x
@@ -4562,16 +4553,12 @@ api.get('/conversations/:id/files', safe(async (req, res) => {
       LIMIT $4`,
     [id, kind, before, limit],
   )
-  const out = await Promise.all(rows.map(async ({ files, ...row }) => {
-    const chat = files.filter((f) => !f.email).map((f) => f.a)
-    let chatFiles: readonly AttachmentDescriptor[] = []
-    if (chat.length > 0) {
-      try { chatFiles = (await freshenMessageAttachments(chat)).attachments }
-      catch (e) {
-        console.warn(`[files] freshenMessageAttachments failed for message ${row.messageId}; falling back to stored URL`, e)
-        chatFiles = normalizeAttachments(chat)
-      }
-    }
+  const chat = rows.map(({ messageId, files }) => ({
+    id: messageId, attachments: files.filter((f) => !f.email).map((f) => f.a) as unknown,
+  }))
+  await refreshMessageAttachments(pool, chat)
+  const out = await Promise.all(rows.map(async ({ files, ...row }, i) => {
+    const chatFiles = normalizeAttachments(chat[i].attachments)
     const mailFiles = await Promise.all(files.filter((f) => f.email).map((f) => emailRoomFile(f.a, f.photo)))
     return { ...row, files: [...chatFiles, ...mailFiles] }
   }))
@@ -4843,6 +4830,33 @@ api.post('/asks/:messageId/answer', async (req, res) => {
 api.post('/asks/:messageId/dismiss', async (req, res) => {
   const { userId, companyId } = await requireCompany(req)
   await sendAskResult(res, dismissAsk({ messageId: req.params.messageId, companyId, personId: userId }))
+})
+
+// Closes the open cards of a room that the person has seen, those asked no
+// later than `through`, each through the path its own card offers, so the
+// room and the agent see what one card's close shows: a question or a secret
+// request is dismissed, and a request is rejected, which only an owner or
+// admin may do. A card asked after `through` stays open: the person confirmed
+// without it.
+api.post('/conversations/:id/asks/close', async (req, res) => {
+  const { id } = req.params
+  const { userId, companyId } = await requireConversationMember(req, id)
+  const through = new Date(typeof req.body?.through === 'string' ? req.body.through : NaN)
+  if (Number.isNaN(through.getTime())) throw new HttpError(400, 'through must be the time the newest card to close was asked')
+  const decides = PRIVILEGED_ROLES.has(await companyRole(companyId, userId))
+  const mine = async () => (await openCards(pool, companyId, id, through)).filter((card) => decides || !card.request)
+  for (const card of await mine()) {
+    const action = { messageId: card.messageId, companyId, personId: userId }
+    try {
+      if (!card.request) await dismissAsk(action)
+      else if (card.coding) await answerAsk({ ...action, input: { option: CODING_APPROVAL_REJECT } })
+      else await rejectAgentChange({ userId, companyId }, card.messageId, {})
+    } catch (e) {
+      // One card's refusal must not keep the others open; `failed` reports what stayed.
+      console.warn(`[asks] closing card ${card.messageId} failed`, e instanceof Error ? e.message : e)
+    }
+  }
+  res.json({ open: await openCounts(pool, id), failed: (await mine()).length })
 })
 
 api.post('/asks/:messageId/secret', async (req, res) => {
@@ -5428,17 +5442,7 @@ api.get('/conversations/:id/messages/:rootId/replies', async (req, res) => {
         ORDER BY m.sequence ASC`,
       [id, rootId, tenant],
     )
-    for (const row of rows) {
-      const stored = row.attachments ?? row.attachment
-      if (!stored) continue
-      try { Object.assign(row, await freshenMessageAttachments(stored)) }
-      catch (e) {
-        console.warn(
-          `[replies] freshenMessageAttachments failed for message ${row.id}; ` +
-          `falling back to stored URL`, e,
-        )
-      }
-    }
+    await refreshMessageAttachments(pool, rows)
     res.json(rows)
   } catch (e) {
     // Don't bury HttpError under 500 — those carry real status codes
@@ -6197,11 +6201,15 @@ api.get('/me/preferences', async (req, res) => {
 api.put('/me/preferences', async (req, res) => {
   const me = userId(req)
   const prefs = req.body ?? {}
+  // `||` would append a list to the stored object instead of merging it.
+  if (Array.isArray(prefs)) { res.status(400).json({ error: 'preferences must be an object' }); return }
+  // A key the write leaves out stays. No client removes one, and an app older
+  // than 0.20 sends the copy it read at start-up, without what was added since.
   await pool.query(
     `INSERT INTO user_preferences (user_id, prefs, updated_at)
      VALUES ($1, $2::jsonb, NOW())
      ON CONFLICT (user_id) DO UPDATE
-        SET prefs = EXCLUDED.prefs, updated_at = NOW()`,
+        SET prefs = user_preferences.prefs || EXCLUDED.prefs, updated_at = NOW()`,
     [me, JSON.stringify(prefs)],
   )
   res.json({ ok: true })

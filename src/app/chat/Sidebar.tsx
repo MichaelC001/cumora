@@ -36,8 +36,8 @@ import {
 import { anchorFrom, IconButton, Menu, MOD, Spinner, useCoarse, useMenu, useTooltip, Dialog, type MenuAnchor, type MenuEntry } from '../ui/primitives'
 import { MAX_CATEGORY_NAME, OTHER_GROUP, byTileOrder, positionAt } from './layoutModel'
 import {
-  alertsIn, alertsOf, buildSections, inChatList, matchesFilter, pickRoom, prunePicks, STATIC_FILTERS, unreadOf,
-  type ListFilter, type Picks, type RoomGroup, type StaticFilter,
+  alertsIn, alertsOf, asksOf, buildSections, inChatList, matchesFilter, pickRoom, prunePicks, readPlan, STATIC_FILTERS, unreadOf,
+  type ListFilter, type Picks, type ReadPlan, type RoomGroup, type StaticFilter,
 } from './listModel'
 import { AgentEditor } from '../sections/agents/Editor'
 import { directRoomWith, type LeaveGuard } from '../sections/agents/model'
@@ -48,6 +48,7 @@ import { MeAvatar } from '../MeAvatar'
 import { AddMembersDialog, ConfirmDialog, CreateGroupDialog } from './RoomDialogs'
 import { RoomGlyph } from './RoomGlyph'
 import { useRoomLayout } from './roomLayout'
+import { UnreadMark } from './UnreadMark'
 
 const FILTER_LABEL: Record<StaticFilter, MessageKey> = {
   all: 'convo.filterAll',
@@ -138,6 +139,34 @@ function markRead(ids: string[]): void {
   }
 }
 
+/** Mark as read, in a room's menu and a group's (`all`). It keeps its place
+ *  when nothing waits there and is off then, so the menu never changes shape.
+ *  Over open cards it says that it closes them, counts them, and asks first:
+ *  a closed card does not open again. */
+export function readEntry(t: Translate, plan: ReadPlan, all: boolean) {
+  const cards = plan.dismiss + plan.reject
+  return {
+    key: 'read',
+    label: t(cards > 0 ? (all ? 'chats.markAllReadClose' : 'chats.markReadClose') : all ? 'chats.markAllRead' : 'chats.markRead'),
+    icon: <IChecks />,
+    detail: cards > 0 ? <span className="nx-mono">{unreadBadge(cards)}</span> : undefined,
+    disabled: plan.unread.length === 0 && cards === 0,
+    onSelect: () => (cards > 0 ? useListMenu.setState({ dialog: 'closeAsks', reading: plan }) : markRead(plan.unread)),
+  }
+}
+
+/** Mark the plan's rooms read and close the open cards it counted, each room
+ *  through one request. Rejects with `failed` when one of them stayed open. */
+export async function closeCards(plan: ReadPlan, failed: string): Promise<void> {
+  markRead(plan.unread)
+  const rooms = await Promise.allSettled(plan.asked.map(async ({ id, through }) => {
+    const closed = await api.closeAsks(id, through)
+    useConversations.getState().setOpenAsks(id, closed.open)
+    if (closed.failed > 0) throw new Error(failed)
+  }))
+  if (rooms.some((r) => r.status === 'rejected')) throw new Error(failed)
+}
+
 /** Start loading a room's messages when a pointer heads for it, so the click
  *  lands on a warm cache. Loading is not reading: App.tsx marks a room read
  *  only once it is shown. */
@@ -204,20 +233,22 @@ function moveCategoryTo(id: string, index: number): void {
 
 /* ── The list's one menu and the dialogs it opens ───────────────────── */
 
-type DialogKind = 'newGroup' | 'newCategory' | 'renameCategory' | 'deleteCategory' | 'renameGroup' | 'addMembers' | 'leave' | 'offboard' | 'hireAgent' | 'invite'
+type DialogKind = 'newGroup' | 'newCategory' | 'renameCategory' | 'deleteCategory' | 'renameGroup' | 'addMembers' | 'leave' | 'offboard' | 'hireAgent' | 'invite' | 'closeAsks'
 
 /** One host for room and category menus, rendered once in the list rather
  *  than per row, so an action that moves or removes its row (Move to, Pin,
  *  Leave) leaves the menu and its dialog to close on their own. */
 interface ListMenuState {
   /** What the menu and its dialogs act on; it outlives the menu. A group
-   *  carries its rooms and their unread total from when it was opened, and
-   *  picked DMs the people in them. */
-  target: { room: string; pickable?: boolean } | { group: string; rooms: string[]; unread: number } | { peers: string[] } | null
+   *  carries what Mark all as read would do to its rooms when it was opened,
+   *  and picked DMs the people in them. */
+  target: { room: string; pickable?: boolean } | { group: string; reading: ReadPlan } | { peers: string[] } | null
   anchor: MenuAnchor | null
   dialog: DialogKind | null
+  /** What the closeAsks dialog asks about, as it stood when the entry was picked. */
+  reading: ReadPlan | null
 }
-export const useListMenu = create<ListMenuState>(() => ({ target: null, anchor: null, dialog: null }))
+export const useListMenu = create<ListMenuState>(() => ({ target: null, anchor: null, dialog: null, reading: null }))
 const openListMenu = (target: NonNullable<ListMenuState['target']>, x: number, y: number) => useListMenu.setState({ target, anchor: { x, y }, dialog: null })
 const openDialog = (dialog: DialogKind, target: ListMenuState['target'] = useListMenu.getState().target) => useListMenu.setState({ dialog, target })
 
@@ -339,7 +370,7 @@ function tileMoves(id: string, t: Translate): MenuEntry[] {
   ]
 }
 
-function roomEntries(c: Conversation, ctx: {
+export function roomEntries(c: Conversation, ctx: {
   t: Translate
   locale: Locale
   phone: boolean
@@ -415,7 +446,7 @@ function roomEntries(c: Conversation, ctx: {
     // Touch has no tile drag, so a tile moves from its menu.
     ...(c.pinned && ctx.editable ? tileMoves(c.id, t) : []),
     mute,
-    ...((c.unread ?? 0) > 0 ? [{ key: 'read', label: t('chats.markRead'), icon: <IChecks />, onSelect: () => markRead([c.id]) }] : []),
+    readEntry(t, readPlan([c]), false),
     ...moveTo,
     ...(c.kind === 'group'
       ? ['sep' as const,
@@ -450,7 +481,7 @@ function ListMenu({ phone }: { phone: boolean }) {
   const t = useT()
   const locale = useLocale()
   const coarse = useCoarse()
-  const { target, anchor, dialog } = useListMenu()
+  const { target, anchor, dialog, reading } = useListMenu()
   const roomId = target && 'room' in target ? target.room : null
   const pick = coarse && target !== null && 'room' in target && target.pickable === true
   const group = target && 'group' in target ? target : null
@@ -484,9 +515,7 @@ function ListMenu({ phone }: { phone: boolean }) {
   } else if (group) {
     const visible = categories.filter((x) => !x.hidden)
     const at = category ? visible.findIndex((x) => x.id === category.id) : -1
-    const read: MenuEntry[] = group.unread > 0
-      ? [{ key: 'read', label: t('chats.markAllRead'), icon: <IChecks />, onSelect: () => markRead(group.rooms) }]
-      : []
+    const read: MenuEntry[] = [readEntry(t, group.reading, true)]
     // The new group lands under this header (see the CreateGroupDialog below).
     const newGroup: MenuEntry = { key: 'group', label: t('chats.newGroup'), icon: <IUsers />, onSelect: () => openDialog('newGroup') }
     // Other has no name to change and always sits last.
@@ -566,6 +595,17 @@ function ListMenu({ phone }: { phone: boolean }) {
         action={t('common.delete')}
         onClose={closeDialog}
         onConfirm={() => { if (category) useRoomLayout.getState().deleteCategory(category.id) }}
+      />
+      <ConfirmDialog
+        open={dialog === 'closeAsks' && reading !== null}
+        title={t('chats.closeAsksTitle')}
+        body={[
+          reading && reading.dismiss > 0 ? t('chats.closeAsksDismiss', { n: reading.dismiss }) : '',
+          reading && reading.reject > 0 ? t('chats.closeAsksReject', { n: reading.reject }) : '',
+        ].filter(Boolean).join(' ')}
+        action={t('chats.closeAsksAction')}
+        onClose={closeDialog}
+        onConfirm={async () => { if (reading) await closeCards(reading, t('chats.closeAsksFailed')) }}
       />
       <ConfirmDialog
         open={dialog === 'leave' && room !== undefined}
@@ -750,24 +790,6 @@ function useTileTarget(id: string) {
   }
 }
 
-/** The list marks unread rooms with a dot, whose count is for screen readers,
- *  and rooms that mention the person or hold open questions for them with a
- *  red count in its place. */
-function UnreadMark({ unread, alerts = 0, tone, className }: {
-  unread: number
-  alerts?: number
-  tone?: 'muted' | 'fresh'
-  className?: string
-}) {
-  const t = useT()
-  const cls = (...c: (string | false | undefined)[]) => ['nx-badge', ...c, className].filter(Boolean).join(' ')
-  if (alerts > 0) {
-    return <span role="img" className={cls('nx-badge--alert')} aria-label={t('chats.alertCount', { n: alerts })}>{unreadBadge(alerts)}</span>
-  }
-  if (unread > 0) return <span role="img" aria-label={t('chat.unreadCount', { n: unread })} className={cls('nx-badge--dot', tone && `nx-badge--${tone}`)} />
-  return null
-}
-
 /**
  * Picking DMs for a new group, on a room of the list. A Cmd click (Ctrl
  * elsewhere) adds or drops a DM, a Shift click adds the run from the last one,
@@ -840,7 +862,7 @@ const RoomTile = memo(function RoomTile({ c, active }: { c: Conversation; active
     >
       <span className="nx-tile__face">
         {pick.picked ? <PickedFace size={coarse ? 44 : 40} /> : <RoomGlyph c={c} size={coarse ? 44 : 40} />}
-        <UnreadMark unread={unread} alerts={alertsIn(c)} tone={muted ? 'muted' : undefined} className="nx-tile__badge" />
+        <UnreadMark unread={unread} alerts={alertsIn(c)} asks={asksOf([c])} tone={muted ? 'muted' : undefined} className="nx-tile__badge" />
       </span>
       <span className="nx-tile__name">{c.title}</span>
     </a>
@@ -982,7 +1004,7 @@ export const RoomRow = memo(function RoomRow({ c, active, swipes = false, pickab
           {typing.length > 0
             ? <span className="nx-room__preview nx-shimmer">{typingLine(t, typing)}</span>
             : <span className="nx-room__preview">{c.preview ? <PreviewText body={c.preview} emojiSize={13} /> : t('chats.noMessages')}</span>}
-          <UnreadMark unread={unread} alerts={alertsIn(c)} tone={muted ? 'muted' : fresh ? 'fresh' : undefined} />
+          <UnreadMark unread={unread} alerts={alertsIn(c)} asks={asksOf([c])} tone={muted ? 'muted' : fresh ? 'fresh' : undefined} />
         </span>
       </span>
     </a>
@@ -1057,10 +1079,7 @@ function useCategoryTarget(g: RoomGroup) {
 
 function GroupHead({ g, collapsed, unread, alerts }: { g: RoomGroup; collapsed: boolean; unread: number; alerts: number }) {
   const t = useT()
-  const hold = useHold((x, y) => {
-    const total = g.rooms.reduce((n, c) => n + (c.unread ?? 0), 0)
-    openListMenu({ group: g.key, rooms: g.rooms.map((c) => c.id), unread: total }, x, y)
-  })
+  const hold = useHold((x, y) => openListMenu({ group: g.key, reading: readPlan(g.rooms) }, x, y))
   const drag = useCategoryDragSource(g.category && !g.category.hidden ? g.category.id : null)
   const target = useCategoryTarget(g)
   return (
@@ -1077,7 +1096,7 @@ function GroupHead({ g, collapsed, unread, alerts }: { g: RoomGroup; collapsed: 
         <IChevronDown className="nx-group__chev" />
         <span className="nx-group__label">{g.category?.name ?? t('chats.other')}</span>
         {g.category?.hidden && <IEyeOff className="nx-group__hidden" />}
-        {collapsed && <UnreadMark unread={unread} alerts={alerts} />}
+        {collapsed && <UnreadMark unread={unread} alerts={alerts} asks={asksOf(g.rooms)} />}
       </button>
     </h2>
   )
@@ -1126,7 +1145,7 @@ type Item =
   | { kind: 'room'; key: string; c: Conversation; group: RoomGroup | null }
   | { kind: 'groupEmpty'; key: string; group: RoomGroup }
   | { kind: 'newCategory'; key: string }
-  | { kind: 'hidden'; key: string; count: number; unread: number; alerts: number }
+  | { kind: 'hidden'; key: string; count: number; unread: number; alerts: number; asks: string[] }
   | { kind: 'empty'; key: string; text: MessageKey }
 
 /** One item of the list; a room's group lights while a room is dragged over it. */
@@ -1141,13 +1160,13 @@ function ItemFrame({ group, children }: { group: RoomGroup | null; children: Rea
   )
 }
 
-function HiddenRow({ count, unread, alerts, open, onToggle }: { count: number; unread: number; alerts: number; open: boolean; onToggle: () => void }) {
+function HiddenRow({ count, unread, alerts, asks, open, onToggle }: { count: number; unread: number; alerts: number; asks: string[]; open: boolean; onToggle: () => void }) {
   const t = useT()
   return (
     <button type="button" className="nx-hidden-row" aria-expanded={open} onClick={onToggle}>
       <IEyeOff />
       <span className="nx-hidden-row__label">{t('chats.hiddenCount', { n: count })}</span>
-      <UnreadMark unread={unread} alerts={alerts} tone="muted" />
+      <UnreadMark unread={unread} alerts={alerts} asks={asks} tone="muted" />
       <IChevronDown className="nx-hidden-row__chev" />
     </button>
   )
@@ -1191,7 +1210,7 @@ function useItems(filter: ListFilter, hiddenOpen: boolean): Item[] {
     for (const g of groups) if (g.rooms.length > 0 || g.category || (dragging && g.key === OTHER_GROUP)) pushGroup(g)
     if (dragging) out.push({ kind: 'newCategory', key: 'new-category' })
     if (hidden.length > 0) {
-      out.push({ kind: 'hidden', key: 'hidden', count: hidden.length, unread: hidden.reduce((n, g) => n + unreadOf(g.rooms), 0), alerts: hidden.reduce((n, g) => n + alertsOf(g.rooms), 0) })
+      out.push({ kind: 'hidden', key: 'hidden', count: hidden.length, unread: hidden.reduce((n, g) => n + unreadOf(g.rooms), 0), alerts: hidden.reduce((n, g) => n + alertsOf(g.rooms), 0), asks: hidden.flatMap((g) => asksOf(g.rooms)) })
       if (hiddenOpen) for (const g of hidden) pushGroup(g)
     }
     return out
@@ -1281,7 +1300,7 @@ function RoomList({ filter, phone, top, activeId, onBackgroundMenu }: {
       case 'groupEmpty':
         return <ItemFrame group={item.group}><div className="nx-group__empty">{t(coarse ? 'chats.holdToMove' : 'chats.dragHere')}</div></ItemFrame>
       case 'newCategory': return <NewCategoryDrop />
-      case 'hidden': return <HiddenRow count={item.count} unread={item.unread} alerts={item.alerts} open={hiddenOpen} onToggle={() => setHiddenOpen((v) => !v)} />
+      case 'hidden': return <HiddenRow count={item.count} unread={item.unread} alerts={item.alerts} asks={item.asks} open={hiddenOpen} onToggle={() => setHiddenOpen((v) => !v)} />
       case 'empty': return <div className="nx-empty">{t(item.text)}</div>
     }
   }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { useTransform, type MotionValue } from 'framer-motion'
+import { ws } from '@/api/client'
 import { copyText } from '@/lib/clipboard'
 import { useT } from '@/lib/i18n'
 import { useAuth } from '@/stores/auth'
@@ -40,6 +40,13 @@ export function useNow(enabled = true): number {
   return useSyncExternalStore(enabled ? subscribeNow : noopSubscribe, () => (enabled ? now : 0))
 }
 
+/** A number worked out from the time. With `enabled`, that clock renders the
+ *  component again when the number changes, not every second. */
+export function useAtNow(read: (now: number) => number, enabled: boolean): number {
+  const value = () => read(Date.now())
+  return useSyncExternalStore(enabled ? subscribeNow : noopSubscribe, value, value)
+}
+
 /** A copy button's state: `copy(text)` copies, and `done` and `label` say how
  *  it went for 1.5 s, so the button can show a check, or a failure, which
  *  plays the error haptic. */
@@ -61,7 +68,7 @@ export function useCopy(): { done: 'copied' | 'failed' | null; label: string; co
 /** How long a finger rests before a press becomes a hold. */
 export const HOLD_MS = 420
 /** A finger that travels further than this is scrolling or swiping, not tapping. */
-const SLOP = 10
+export const SLOP = 10
 
 // The hold the last finger to land started; one finger holds one thing.
 let waitingHold: (() => void) | null = null
@@ -150,14 +157,10 @@ export function useSwipe(onSwipe: (() => void) | null, stopRowHold?: () => void)
   return ref
 }
 
-export function useParallax(topX: MotionValue<number>): MotionValue<number> {
-  const [w, setW] = useState(() => window.innerWidth || 390)
-  useEffect(() => {
-    const onResize = () => setW(window.innerWidth || 390)
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
-  return useTransform(topX, (v) => -w * 0.3 + (v / w) * (w * 0.3))
+/** Runs `work` once the browser has taken the next frame. A slide that starts
+ *  now is then on its way, and work that holds the page does not hold it. */
+export function afterFrame(work: () => void): void {
+  requestAnimationFrame(() => setTimeout(work))
 }
 
 /** The last value that was not null. A dialog keeps showing what it was
@@ -166,6 +169,16 @@ export function useLastPresent<T>(value: T | null | undefined): T | null {
   const last = useRef<T | null>(null)
   if (value !== null && value !== undefined) last.current = value
   return last.current
+}
+
+/** Whether the app's socket to the server is open, read once a second. */
+export function useSocketOpen(): boolean {
+  const [open, setOpen] = useState(() => ws.isOpen())
+  useEffect(() => {
+    const id = window.setInterval(() => setOpen(ws.isOpen()), 1000)
+    return () => window.clearInterval(id)
+  }, [])
+  return open
 }
 
 /** Whether the viewer owns or administers the active workspace. */

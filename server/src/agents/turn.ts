@@ -22,6 +22,7 @@ import { env } from '../env.js'
 import { redis } from '../redis.js'
 import { readLocalMessageAttachment } from '../local-attachment-files.js'
 import { messageAttachmentStorageKey } from '../storage-keys.js'
+import { excerptedFiles, isTextLike } from '../attachments/input-parts.js'
 import { ATTACHMENT_TEXT_EXCERPT_BYTES, normalizeAttachments } from '../../../shared/attachments.js'
 import { classifyInboxTriage, gateSyntheticWake } from './inbox-triage.js'
 import { GLANCE_YIELD_RULES } from './glance-protocol.js'
@@ -408,11 +409,13 @@ interface TrustedAttachmentSource {
 
 /** Resolve message content exclusively from Cumora storage. The persisted URL
  *  is presentation data and must never select a server-side fetch target;
- *  regenerate it from the validated key and fail closed for legacy/external
- *  references. External image links remain visible in text context, but are
- *  deliberately not downloaded by this process. */
+ *  regenerate it from the validated key and fail closed without one. The
+ *  runtime loader leaves `key` only on a file this workspace holds, so a key
+ *  that could be read out of the URL is not used. External image links remain
+ *  visible in text context, but are deliberately not downloaded by this
+ *  process. */
 async function trustedAttachmentSource(att: InboxAttachment): Promise<TrustedAttachmentSource | null> {
-  const key = messageAttachmentStorageKey(att, env.R2_PUBLIC_BASE)
+  const key = att.key ? messageAttachmentStorageKey(att, env.R2_PUBLIC_BASE) : null
   if (!key) return null
   try {
     const { storage } = await import('../storage.js')
@@ -700,15 +703,11 @@ function renderContext(
 
 /* ─── Text-file extraction for agent context ─────────────────────────
  * When a user (or another agent) attaches a text-like file, we fetch up to
- * MAX_TEXT_ATTACHMENT_BYTES of bytes and inject them directly into the
+ * ATTACHMENT_TEXT_EXCERPT_BYTES of bytes and inject them directly into the
  * agent's wake prompt as a fenced code block. This is the difference
  * between "an agent NOTICES Alice sent me a config.yaml" and "an agent
  * actually READS the config.yaml" — Skype-like behaviour.
  */
-const TEXT_LIKE_MIMES = new Set([
-  'application/json', 'application/x-yaml', 'application/x-toml', 'application/xml',
-  'application/javascript', 'application/sql',
-])
 
 /** Return a short fence language label for a mime, used purely as a hint
  *  for syntax highlighting on the agent's side. */
@@ -732,8 +731,7 @@ interface TextExcerpt { lang: string; text: string; truncated: boolean }
  *  the "[attachment: file ...]" pointer-only line. */
 async function readTextAttachment(att: InboxAttachment): Promise<TextExcerpt | null> {
   const mime = (att.mime ?? '').toLowerCase()
-  const looksTextual = mime.startsWith('text/') || TEXT_LIKE_MIMES.has(mime)
-  if (!looksTextual) return null
+  if (!isTextLike(mime)) return null
 
   const source = await trustedAttachmentSource(att)
   if (!source) return null
@@ -768,20 +766,15 @@ async function readTextAttachment(att: InboxAttachment): Promise<TextExcerpt | n
   }
 }
 
-/** Load text excerpts for every text-like attachment in the inbox in
- *  parallel. Returns a Map keyed by message id so renderContext can
- *  inline the content under the matching line. */
+/** Load the wake's text excerpts in parallel. Returns a Map keyed by message
+ *  id and file index so renderContext can inline the content under the
+ *  matching line. */
 async function loadTextExcerpts(items: InboxRow[]): Promise<Map<string, TextExcerpt>> {
   const out = new Map<string, TextExcerpt>()
-  const work: Array<Promise<void>> = []
-  for (const m of items) {
-    for (const [index, attachment] of normalizeAttachments(m.attachments ?? m.attachment).entries()) {
-      work.push(readTextAttachment(attachment as InboxAttachment).then((ex) => {
-        if (ex) out.set(`${m.id}\0${index}`, ex)
-      }))
-    }
-  }
-  await Promise.all(work)
+  await Promise.all(excerptedFiles(items).map(async ({ messageId, index, attachment }) => {
+    const excerpt = await readTextAttachment(attachment as InboxAttachment)
+    if (excerpt) out.set(`${messageId}\0${index}`, excerpt)
+  }))
   return out
 }
 

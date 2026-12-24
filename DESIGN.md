@@ -37,6 +37,16 @@ The rules below are the app's design rules; the code-level rules (smoothness det
 - Give every hover or drag action a tap or long-press path.
 - Put hover styles inside `@media (hover: hover)`, or they stick after a tap.
 
+## Mascot
+
+The mascot is one flat cloud drawn in SVG (`src/app/ui/Mascot.tsx`, colors `--mascot-*` in `tokens.css`): three bumps, sky-blue feet, peach cheeks, a white body with one lower shade and a thin outline. Its expressions are parts of that one body, picked by `mood`, so a new expression is a new part, never a new picture.
+
+- It shows only at moments people already see: the desktop's empty chat screen, the 56px mark of the cards before the app (sign-in, the web host's sign-in, an invite, no workspace, the web hand-off, onboarding), the page a browser shows after a desktop sign-in and the preview card a messenger shows for an invite link. It gets no screen of its own.
+- Moods: idle blinks every 4 to 7 s, now and then twice. Happy (`^^` eyes and sparkles) shows on the empty screen while every listed room is read, and for a moment after a poke. Sleep (closed eyes on a desaturated body) shows there while the socket to the server is closed. Wave (a raised arm with a three-finger hand that stays outside the body's outline, so it reads as a hand at 56px) shows where it greets someone signing in or invited.
+- Motion: on the empty screen it bobs with a ground shadow that shrinks as it rises. On a hover device it grows by 3% and its face turns toward the pointer; a press squashes it and a click makes it jump with `^^` eyes. Under reduced motion nothing moves, and the moods still switch.
+- Sizes: 16px (the SVG favicon, outlined on a transparent canvas like every `rel="icon"` image), 22px (the menu-bar template, one color with the eyes cut out, plus an unread dot) and 32px (the favicon PNG) are their own simplified marks with two bumps and bigger eyes, never a scaled-down copy. 56px and up draw the full character.
+- SVG: the in-app mascot and the small marks (`public/favicon.svg`, `build/mark.svg`, `build/tray-template*.svg`) and the invite link's card (`build/invite-card.svg`, the same waving mascot the invite page shows); `scripts-gen-small-icons.mjs` renders their PNGs. Rendered by an image model, with a PNG of the SVG master as the reference: `build/icon.png` (the footless cloud on a full-bleed sky tile, no baked corners), `build/icon.src.png` (the transparent mascot) and `assets/icon-foreground.png` (the icon's cloud for Android's adaptive icon). `scripts-make-mac-icon.py`, `scripts-gen-ios-assets.mjs` and `scripts-gen-android-assets.mjs` derive every other icon, logo and splash from them.
+
 ## Shell
 
 No top-level screen shows its section's title.
@@ -46,14 +56,16 @@ No top-level screen shows its section's title.
 - A desktop window ends in the status bar (`src/app/StatusBar.tsx`). Its first chip is the workspace, which opens the workspace menu: the workspaces to switch to, the active one's settings (Workspace info for a member, who sees the same page), Invite people for owners and admins, and New workspace — without personal Settings or Sign out. Then come the computers online (a menu of the machines), the agents (Agent trust) and the fullest usage window, each opening its Settings group, and Invite people for owners and admins at the end. A chip that has nothing to show stays out, and usage is read again when the app comes back to the foreground. The rail keeps no workspace button; its first section lines up with the header row.
 - Every phone top-level screen, its loading and failure states included, shows the viewer's own avatar (`MeAvatar` in `src/app/MeAvatar.tsx`) at the left of its header row, with the screen's buttons on the right. It opens the phone account sheet that starts with the viewer, a Settings button, the appearance and every settings group (including General/Language and Workspace), followed by the workspace switcher, workspace settings/info, Invite people, New workspace and Sign out.
 - Every section on the desktop rail (`src/app/Rail.tsx`) can be hidden or reordered from its right-click menu (long-press on touch, Shift+F10 or Menu key on keyboard), and reordered by mouse drag with a drop line outside the flow. When one or more sections are hidden, a chevron toggle at the bottom of the section list expands or collapses them inline so they stay reachable in place (including when every section is hidden); right-clicking or long-pressing an expanded hidden section offers Show, and empty space or the toggle opens the restore menu. Hiding the active section moves to the first remaining visible section. The layout is stored in per-user preferences (`railLayout`).
+- The phone tab bar (`src/app/TabBar.tsx`) shows Chats, then the sections the person chose, and a round More button beside it. One list of tabs serves every screen of the account (`tabBarLayout` in per-user preferences): a screen shows as many of them as `tabBarLimit` in `src/app/tabBarLayout.ts` gives its width, and the tabs that do not fit wait in More. Chats is always the first tab.
+- More opens a sheet (`src/app/TabBarSheet.tsx`) with the sections that are not tabs, over a copy of the bar that lies where the bar itself does, so the sheet lies on the bottom edge under a mouse too. A section dragged onto the copy becomes a tab where the drop line shows, or takes the place of the tab it is dropped on when the bar is full, and a tab dragged off the copy leaves the bar. A finger holds a section before it lifts, since one that moves first scrolls the tiles, and a mouse drags it at once. A section that lifts turns Edit tab bar on, and it stays on until the sheet closes. Edit tab bar lets a finger drag at once too, and does the same by tap: a section becomes a tab, or opens the tabs it can replace, and a tab opens a menu that moves it left or right or takes it off the bar.
 - A landmark with no visible heading is named with its section's `nav.*` label.
 
 ## Before the app
 
 The maintainer chose one frame for what a person meets before or outside the app (`src/app/auth/`): sign-in, an invite link, no workspace, the waitlist and suspended notices, the public web host and the session check.
 
-- One card, 340px wide, in the middle of the window: a 56px mark (the app's cloud, a workspace's initial or a state's icon), a title, a line, then buttons. The sign-in, invite and web headings take the 24px step; every other title is 14px. A signed-in screen adds a header row with the viewer's avatar, whose menu signs out.
-- An invite link's page is its sign-in: who invited you, the workspace and the note above the provider buttons. One sign-in joins and lands in the chat list.
+- One card, 340px wide, in the middle of the window: a 56px mark (the mascot, or a state's icon), a title, a line, then buttons. The sign-in, invite and web headings take the 24px step; every other title is 14px. A signed-in screen adds a header row with the viewer's avatar, whose menu signs out.
+- An invite link's page is its sign-in: who invited you, the workspace and the note above the provider buttons. One sign-in joins and lands in the chat list. In a messenger the link shows a card with the waving mascot, who invited you and the workspace; a link that no longer works shows none.
 - The API server switch is a line at the bottom of the sign-in card that opens a popover (a sheet on touch).
 - The session check signs out only when the server refuses the session (a 4xx other than 408 and 429). Offline, a server that does not answer and a rate limit each show a card that tries again by itself, 10 s per try with a growing pause, with Try again and Sign out.
 - `index.html` puts `nx` on `<html>` and paints the token background before any script runs.
@@ -118,9 +130,9 @@ Docs (`src/app/sections/docs/`) pairs the document list with a collaborative edi
 
 ## Mail
 
-Mail (`src/app/sections/mail/`) holds the person's email threads apart from the chat list, on the shared list-detail skeleton. The rail lists it after Chats, and a phone reaches it from More.
+Mail (`src/app/sections/mail/`) holds the person's email threads apart from the chat list, on the shared list-detail skeleton. The rail lists it after Chats, and a phone reaches it from More, or from its tab once the person made it one.
 
-- An email thread never shows in the chat list, its tiles, the palette or the recent rooms, and its unread count sits on Mail's badge, not on Chats' (on a phone, on More). Notifications open a thread in Mail; a chats URL that names one opens it in Mail, and a Mail URL that names any other room opens it in chats.
+- An email thread never shows in the chat list, its tiles, the palette or the recent rooms, and its unread count sits on Mail's badge, not on Chats' (on a phone, on its tab, or on More while it is not one). Notifications open a thread in Mail; a chats URL that names one opens it in Mail, and a Mail URL that names any other room opens it in chats.
 - A row names who wrote the latest mail, or who it went to when the viewer wrote it, then the subject and the text. Nothing opens a thread by itself, because opening a thread reads it.
 - A name in a mail header is whatever its sender wrote, so where no address shows beside it (a row, To and Cc, the reply box), an address goes by a participant's name only when it is that participant's address, and anyone else goes by the address. A row names mail from outside by its address even when that address is a member's, because the server could not tell that the member sent it.
 - A thread shows each mail as a card: the sender and their address, To and Cc, the time, and for mail that failed to go out, the reason and when Cumora tries again. Mail the server could not tie to a member is authored by `external:<address>`; its name is whatever the sender wrote, so it carries the External mark and never a member's face.
@@ -159,7 +171,7 @@ Ship (`src/app/sections/shipping/`) lists features beside the open one (`/shippi
 
 ## Observability
 
-Observability (`src/app/sections/observability/`) is the developer view of what the agents did. It shows only while developer mode is on: otherwise the rail and More leave it out and `/observability` goes to chats. The tab, the filters, the run and the file are in the URL (`params.ts`).
+Observability (`src/app/sections/observability/`) is the developer view of what the agents did. It shows only while developer mode is on: otherwise the rail, the phone tab bar and More leave it out and `/observability` goes to chats. The tab, the filters, the run and the file are in the URL (`params.ts`).
 
 - Four tabs share one header row: the viewer's avatar, the tabs, the tab's pop-up buttons and Refresh. Traces and Workspace put a resizable list beside the open run or file on a desktop; a phone pushes the run or file over the list.
 - Auto refresh is on by default. Every 3 seconds while the window is visible it reloads the runs and the open run's events, and keeps what is on screen, opened events included. A failed refresh keeps the data and says why above it.

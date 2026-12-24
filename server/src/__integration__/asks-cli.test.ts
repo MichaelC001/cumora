@@ -122,7 +122,8 @@ test('[integration] ask posts one message with its card in one transaction', asy
   assert.ok(messageEvent && askEvent && extraMessages.length === 0 && extraAsks.length === 0, 'one event of each')
   assert.deepEqual(messageEvent.payload.message.ask, ask)
   assert.deepEqual(askEvent.payload.ask, ask)
-  assert.deepEqual(askEvent.payload.open, { members: 1, deciders: 1, firstMember: id, firstDecider: id })
+  const askedAt = [new Date(String(ask?.createdAt)).toISOString()]
+  assert.deepEqual(askEvent.payload.open, { members: 1, deciders: 1, firstMember: id, firstDecider: id, memberTimes: askedAt, deciderTimes: askedAt })
   assert.equal(askEvent.created_at.getTime(), messageEvent.created_at.getTime(), 'both rows carry one transaction time')
 
   const plain = await cli(AGENT, 'reply', PAIR, 'a plain reply')
@@ -239,7 +240,7 @@ test('[integration] ask close folds only the caller\'s own open choice, stores a
   const events = await askEvents(id)
   assert.equal(events.length, 2, 'one ask.updated for the question, one for the close')
   assert.deepEqual(events[1].payload.ask, folded)
-  assert.deepEqual(events[1].payload.open, { members: 0, deciders: 0, firstMember: null, firstDecider: null })
+  assert.deepEqual(events[1].payload.open, { members: 0, deciders: 0, firstMember: null, firstDecider: null, memberTimes: [], deciderTimes: [] })
 
   const again = await cli(AGENT, 'ask', 'close', id, '--reason', 'second reason')
   assert.equal(again.ok, true, 'closing twice ends where the agent wanted')
@@ -299,11 +300,12 @@ test('[integration] --body takes text above the question as a flag, a flag with 
   }
   assert.equal(await body('--body', 'Release is ready.\\nTwo fixes left.'), 'Release is ready.\nTwo fixes left.\n\nPick a time?')
   assert.equal(await body('--body', 'real\nnewline'), 'real\nnewline\n\nPick a time?')
+  assert.equal(await body('--body', '--- notes'), '--- notes\n\nPick a time?', 'no flag starts with three dashes')
   assert.equal(await body('--body=--- notes ---'), '--- notes ---\n\nPick a time?')
   assert.equal(await body('--', '--- heading\\n`code` $(x)', 'more'), '--- heading\\n`code` $(x) more\n\nPick a time?')
   assert.equal(await body('--continue', '--', 'after flags'), 'after flags\n\nPick a time?')
 
-  const bare = await cli(AGENT, 'ask', PAIR, 'Pick a time?', 'Now', 'Later', '--body', '--- notes')
+  const bare = await cli(AGENT, 'ask', PAIR, 'Pick a time?', 'Now', 'Later', '--body', '--continue')
   assert.equal(bare.ok, false)
   assert.match(bare.text, /^--body needs its text right after it/)
   const twice = await cli(AGENT, 'ask', PAIR, 'Pick a time?', 'Now', 'Later', '--body', 'one', '--', 'two')

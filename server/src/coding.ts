@@ -36,7 +36,7 @@ const MAX_COMPANY_ACTIVE_SESSIONS = 100
 const MAX_COMPUTER_CONCURRENT_TURNS = 8
 const FORCE_KILL_SWEEP_GRACE_SEC = 15
 const RETRYABLE_WORK_KINDS = new Set<CodingOperation['kind']>(['launch', 'send', 'cleanup'])
-/** Reminder cadences modeled on opgginc/cumora's coding poller: quiet running
+/** Reminder cadences of the coding poller: quiet running
  *  check at 30m; undecided resting sessions at 30m -> 3h -> every 6h; waiting
  *  approvals/questions at 3h -> every 6h (bounded to 7 days). */
 export const CODING_RUNNING_REMINDER_MS = 30 * 60_000
@@ -109,6 +109,9 @@ type T3ReadItem = {
 
 export type CodingApprovalDecision = 'approve' | 'reject' | 'approve_and_trust'
 
+/** The option that rejects, on every coding approval card. */
+export const CODING_APPROVAL_REJECT = 1
+
 /** Fixed option index contract across all coding approval cards:
  *  0 = Approve once, 1 = Reject, 2 = Approve & trust future push/PR (never delete_branch).
  *  Keeping 0/1 identical across every card prevents index-shift accidents on delete_branch. */
@@ -118,7 +121,7 @@ export function decisionForCodingApproval(
 ): CodingApprovalDecision | null {
   if (!Number.isInteger(option)) return null
   if (option === 0) return 'approve'
-  if (option === 1) return 'reject'
+  if (option === CODING_APPROVAL_REJECT) return 'reject'
   if (option === 2 && action !== 'delete_branch') return 'approve_and_trust'
   return null
 }
@@ -2295,7 +2298,7 @@ export interface CodingWakeBrief {
 }
 
 /** Build the manager wake brief for coding status changes and periodic reminders.
- *  Prompting follows opgginc/cumora's discipline: inspect before acting, never
+ *  Prompting discipline: inspect before acting, never
  *  answer with secrets/credentials unless asked by a person in the room, point
  *  owners to the room's Coding tab without raw internal links, and never panic-
  *  cancel a quiet running session without a confirmed blocker. */
@@ -2409,7 +2412,7 @@ async function wakeManagers() {
 }
 
 async function remindCodingSessions() {
-  // Periodic reminders modeled on opgginc/cumora: quiet running runs (30m), waiting questions/approvals (3h -> 6h),
+  // Periodic reminders: quiet running runs (30m), waiting questions/approvals (3h -> 6h),
   // and undecided resting sessions (30m -> 3h -> 6h, capped at 7 days so archived history stays quiet).
   const { rows } = await pool.query<{
     agent_id: string

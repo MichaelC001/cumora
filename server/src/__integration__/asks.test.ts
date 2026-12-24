@@ -173,6 +173,16 @@ async function card(messageId: string) {
   return rows[0]
 }
 
+async function askedAt(...ids: string[]): Promise<Date[]> {
+  const { rows } = await pool.query<{ at: Date }>(`SELECT created_at AS at FROM message_asks WHERE message_id = ANY($1) ORDER BY created_at`, [ids])
+  return rows.map((r) => r.at)
+}
+/** What an event says is open when `id` is the only open question. */
+async function onlyOpen(id: string) {
+  const times = (await askedAt(id)).map((at) => at.toISOString())
+  return { members: 1, deciders: 1, firstMember: id, firstDecider: id, memberTimes: times, deciderTimes: times }
+}
+
 async function outbox(channel: string, where: string, id: string) {
   const { rows } = await pool.query<{ payload: Body; created_at: Date }>(
     `SELECT payload, created_at FROM realtime_outbox WHERE channel = $1 AND ${where} = $2`, [channel, id],
@@ -199,7 +209,7 @@ test('[integration] an answer posts one reply by the person quoting the question
   const [messageEvent, ...extraMessage] = await messageEvents(replyId)
   assert.ok(askEvent && messageEvent && extraAsk.length === 0 && extraMessage.length === 0, 'one event of each')
   assert.deepEqual(askEvent.payload.ask, answered)
-  assert.deepEqual(askEvent.payload.open, { members: 1, deciders: 1, firstMember: otherId, firstDecider: otherId }, 'the other question is still open')
+  assert.deepEqual(askEvent.payload.open, await onlyOpen(otherId), 'the other question is still open')
   assert.equal(askEvent.payload.conversationId, ROOM)
   assert.deepEqual(messageEvent.payload.message.answersAsk, { questionId, kind: 'choice' })
   assert.equal(messageEvent.payload.message.quotedMessageId, questionId)
@@ -302,7 +312,7 @@ test('[integration] a person dismisses an open question once, nothing is posted,
   const [event, ...extra] = await askEvents(questionId)
   assert.ok(event && extra.length === 0)
   assert.deepEqual(event.payload.ask, first.body.ask)
-  assert.deepEqual(event.payload.open, { members: 1, deciders: 1, firstMember: otherId, firstDecider: otherId })
+  assert.deepEqual(event.payload.open, await onlyOpen(otherId))
 
   const again = await dismiss(PEER, questionId)
   assert.equal(again.status, 409)
@@ -381,21 +391,35 @@ test('[integration] open counts take cards that are neither answered nor dismiss
   const departedId = await ask({ agentId: departedAgent, ago: 55 })
   const requestId = await ask({ kind: 'agent', ago: 50 })
   const questionId = await ask({ ago: 40 })
-  await ask({ kind: 'secret', ago: 30 })
+  const secretId = await ask({ kind: 'secret', ago: 30 })
   const otherId = await ask({ roomId: OTHER_ROOM, companyId: OTHER, agentId: OTHER_AGENT })
 
   assert.deepEqual(
     await openCounts(pool, ROOM),
-    { members: 4, deciders: 5, firstMember: leftId, firstDecider: leftId },
+    {
+      members: 4, deciders: 5, firstMember: leftId, firstDecider: leftId,
+      memberTimes: await askedAt(leftId, departedId, questionId, secretId),
+      deciderTimes: await askedAt(leftId, departedId, requestId, questionId, secretId),
+    },
     'precondition: every agent is in the room',
   )
   await pool.query(`DELETE FROM conversation_members WHERE conversation_id = $1 AND participant_id = $2`, [ROOM, leftAgent])
-  assert.deepEqual(await openCounts(pool, ROOM), { members: 3, deciders: 4, firstMember: departedId, firstDecider: departedId })
+  assert.deepEqual(await openCounts(pool, ROOM), {
+    members: 3, deciders: 4, firstMember: departedId, firstDecider: departedId,
+    memberTimes: await askedAt(departedId, questionId, secretId),
+    deciderTimes: await askedAt(departedId, requestId, questionId, secretId),
+  })
   await pool.query(`UPDATE participants SET departed_at = NOW() WHERE id = $1`, [departedAgent])
 
-  assert.deepEqual(await openCounts(pool, ROOM), { members: 2, deciders: 3, firstMember: questionId, firstDecider: requestId })
-  assert.deepEqual(await openCounts(pool, OTHER_ROOM), { members: 1, deciders: 1, firstMember: otherId, firstDecider: otherId })
-  assert.deepEqual(await openCounts(pool, `g-empty-${run}`), { members: 0, deciders: 0, firstMember: null, firstDecider: null })
+  assert.deepEqual(await openCounts(pool, ROOM), {
+    members: 2, deciders: 3, firstMember: questionId, firstDecider: requestId,
+    memberTimes: await askedAt(questionId, secretId),
+    deciderTimes: await askedAt(requestId, questionId, secretId),
+  })
+  assert.deepEqual(await openCounts(pool, OTHER_ROOM), {
+    members: 1, deciders: 1, firstMember: otherId, firstDecider: otherId, memberTimes: await askedAt(otherId), deciderTimes: await askedAt(otherId),
+  })
+  assert.deepEqual(await openCounts(pool, `g-empty-${run}`), { members: 0, deciders: 0, firstMember: null, firstDecider: null, memberTimes: [], deciderTimes: [] })
 })
 
 test('[integration] a page of messages carries the card on the question and answersAsk on the reply', async () => {
@@ -479,4 +503,112 @@ test('[integration] a message quoting a card or its answer carries its question 
   assert.deepEqual([row(rows, plain.body.id).quoted.question, row(rows, plain.body.id).quoted.questionKind], [null, null])
   const quotingRequest = await thread(requestId)
   assert.deepEqual(quotingRequest.map((m) => m.quoted.questionKind), ['agent', 'agent'], 'a thread under an agent card')
+})
+
+/** A coding approval: a choice card that a publish request waits on. */
+async function codingApproval(): Promise<string> {
+  const messageId = await ask({ options: ['Approve', 'Reject'] })
+  const computerId = `cmp-${randomUUID()}`
+  const sessionId = `cs-${randomUUID()}`
+  await pool.query(`INSERT INTO computers (id, company_id, name, kind) VALUES ($1, $2, 'Bench', 'byoa')`, [computerId, COMPANY])
+  await pool.query(
+    `INSERT INTO coding_sessions
+       (id, company_id, conversation_id, agent_id, computer_id, engine, project_binding, project_key, title, standing, branch, head_sha)
+     VALUES ($1, $2, $3, $4, $5, 'claude', 'bound', 'proj', 'Push', 'waiting', 'feat/x', 'abc123')`,
+    [sessionId, COMPANY, ROOM, AGENT, computerId],
+  )
+  await pool.query(
+    `INSERT INTO coding_publish_requests (id, session_id, message_id, action, approved_head_sha, state)
+     VALUES ($1, $2, $3, 'push', 'abc123', 'pending')`,
+    [`cp-${randomUUID()}`, sessionId, messageId],
+  )
+  return messageId
+}
+
+const NONE_OPEN = { members: 0, deciders: 0, firstMember: null, firstDecider: null, memberTimes: [], deciderTimes: [] }
+/** `through` is the time of the newest card the caller saw, as the chat list sends it. */
+const closeCards = (as: string, through: unknown) => post(as, `/conversations/${ROOM}/asks/close`, { through })
+const listed = async (as: string) => ((await get(as, '/conversations')).body as Body[]).find((c) => c.id === ROOM)
+
+async function cardRows(ids: string[]) {
+  const { rows } = await pool.query<{ id: string; dismissed_by: string | null; answered_by: string | null; answer_option: number | null }>(
+    `SELECT message_id AS id, dismissed_by, answered_by, answer_option FROM message_asks WHERE message_id = ANY($1::text[])`, [ids],
+  )
+  return ids.map((id) => {
+    const r = rows.find((x) => x.id === id)
+    return [r?.dismissed_by ?? null, r?.answered_by ?? null, r?.answer_option ?? null]
+  })
+}
+
+test('[integration] closing a room\'s cards dismisses its questions and secret requests and, for an owner, rejects its requests', async () => {
+  const question = await ask()
+  const secret = await ask({ kind: 'secret' })
+  const request = await ask({ kind: 'agent' })
+  const coding = await codingApproval()
+  const answered = await ask()
+  assert.equal((await answer(PEER, answered, { option: 0 })).status, 200)
+  const before = await listed(ME)
+  assert.deepEqual([before.openAsks, before.openRequests], [4, 2], 'the list tells the requests apart from what a dismissal closes')
+  const cards = await page()
+  assert.deepEqual([row(cards, coding).ask.coding, row(cards, question).ask.coding], [true, false], 'a page marks the coding approval')
+
+  const res = await closeCards(ME, before.openAskTimes.at(-1))
+  assert.deepEqual([res.status, res.body], [200, { open: NONE_OPEN, failed: 0 }])
+  assert.deepEqual(await cardRows([question, secret, request, coding, answered]), [
+    [ME, null, null],
+    [ME, null, null],
+    [null, ME, 1],
+    [null, ME, 1],
+    [null, PEER, 0],
+  ])
+  assert.deepEqual((await replies(question)).length + (await replies(secret)).length, 0, 'a dismissal posts nothing')
+  assert.deepEqual((await replies(request)).map((m) => [m.author_id, m.body]), [[ME, 'Rejected.']])
+  assert.deepEqual((await replies(coding)).map((m) => [m.author_id, m.body]), [[ME, 'Reject']])
+  const { rows: [publish] } = await pool.query<{ state: string }>(`SELECT state FROM coding_publish_requests WHERE message_id = $1`, [coding])
+  assert.equal(publish.state, 'rejected')
+  const after = await listed(ME)
+  assert.deepEqual([after.openAsks, after.openRequests], [0, 0])
+
+  const again = await closeCards(ME, before.openAskTimes.at(-1))
+  assert.deepEqual([again.status, again.body], [200, { open: NONE_OPEN, failed: 0 }], 'with nothing open it changes nothing')
+})
+
+test('[integration] a member\'s close leaves the requests an owner or admin decides, and nobody outside the room closes a card', async () => {
+  await pool.query(`UPDATE company_members SET role = 'member' WHERE company_id = $1 AND user_id = $2`, [COMPANY, PEER])
+  const request = await ask({ kind: 'agent' })
+  const coding = await codingApproval()
+  const question = await ask()
+  const mine = await listed(PEER)
+  assert.deepEqual([mine.openAsks, mine.openRequests], [1, 0])
+  const through = mine.openAskTimes.at(-1)
+
+  assert.equal((await closeCards(OUTSIDER, through)).status, 404)
+  assert.equal((await post(FOREIGN, `/conversations/${ROOM}/asks/close`, { through }, OTHER)).status, 404)
+  assert.deepEqual(await cardRows([question, request, coding]), [[null, null, null], [null, null, null], [null, null, null]])
+
+  const res = await closeCards(PEER, through)
+  assert.deepEqual([res.status, res.body.failed, res.body.open.members, res.body.open.deciders], [200, 0, 0, 2])
+  assert.deepEqual(await cardRows([question, request, coding]), [[PEER, null, null], [null, null, null], [null, null, null]])
+})
+
+test('[integration] a close takes the cards asked up to the newest one the person saw: a later card stays open, and a call without that time is refused', async () => {
+  const seen = await ask({ ago: 2 })
+  const later = await ask()
+  const [through] = await askedAt(seen)
+  assert.equal((await closeCards(ME, undefined)).status, 400)
+  assert.equal((await closeCards(ME, 'yesterday')).status, 400)
+  assert.deepEqual(await cardRows([seen, later]), [[null, null, null], [null, null, null]])
+
+  const res = await closeCards(ME, through.toISOString())
+  assert.deepEqual([res.status, res.body.failed, res.body.open.deciders, res.body.open.firstDecider], [200, 0, 1, later])
+  assert.deepEqual(await cardRows([seen, later]), [[ME, null, null], [null, null, null]])
+})
+
+test('[integration] a card that does not close is counted as failed and does not keep the next one open', async () => {
+  // Its rejection has no message to quote, so it rolls back.
+  const broken = await ask({ kind: 'agent', withMessage: false })
+  const question = await ask()
+  const res = await closeCards(ME, (await listed(ME)).openAskTimes.at(-1))
+  assert.deepEqual([res.status, res.body.failed, res.body.open.deciders, res.body.open.firstDecider], [200, 1, 1, broken])
+  assert.deepEqual(await cardRows([broken, question]), [[null, null, null], [ME, null, null]])
 })
