@@ -47,6 +47,7 @@ import { inprocClient } from './inproc-client.js'
 import { type AgentRuntimeClaims, verifyAgentToken } from './jwt.js'
 import { attachWakeStream, } from './wake-bus.js'
 import { ASK_SECRET_KEY_PREFIX, SecretError, takeSecret } from '../../askSecrets.js'
+import { isToolKind } from '../../../../shared/toolKind.js'
 import { HttpError } from '../../messages.js'
 import { normalizeStorageKey } from '../../storage-keys.js'
 import { storage } from '../../storage.js'
@@ -440,16 +441,20 @@ runtimeRouter.get('/roster', withAgent(async (c, _req, res) => {
 // ─── status + presence ──────────────────────────────────────────────
 
 runtimeRouter.post('/status', withAgent(async (c, req, res) => {
-  const body = req.body as { status?: string } | undefined
+  const body = req.body as { status?: string; tool?: unknown } | undefined
   if (!body?.status) { res.status(400).json({ error: 'status required' }); return }
-  await inprocClient.setStatus(c.sub, body.status as 'avail' | 'working' | 'thinking' | 'waiting' | 'resting')
+  await inprocClient.setStatus(c.sub, body.status as 'avail' | 'working' | 'thinking' | 'waiting' | 'resting', isToolKind(body.tool) ? body.tool : null)
   res.json({ ok: true })
 }))
 
 runtimeRouter.post('/status/heartbeat', withAgent(async (c, req, res) => {
-  const body = req.body as { status?: string } | undefined
+  const body = req.body as { status?: string; tool?: unknown } | undefined
   if (!body?.status) { res.status(400).json({ error: 'status required' }); return }
-  await inprocClient.heartbeatStatus(c.sub, body.status as 'working' | 'thinking' | 'waiting')
+  // A renewal changes nothing. An older daemon names no tool and a newer one
+  // may name a kind this server does not know: the event then names none
+  // either, and the apps keep the tool they show.
+  const tool = isToolKind(body.tool) || body.tool === null ? body.tool : undefined
+  await inprocClient.heartbeatStatus(c.sub, body.status as 'working' | 'thinking' | 'waiting', tool)
   res.json({ ok: true })
 }))
 

@@ -1,8 +1,10 @@
 import { create } from 'zustand'
+import { wakeAvatarImgs } from '@/lib/avatarCache'
 import { isForActiveWorkspace } from '@/lib/tenant-events'
 import { useAuth } from '@/stores/auth'
 import { api, ws, type ApiParticipant } from '@/api/client'
 import type { Participant, Status } from '@/types'
+import type { ToolKind } from '../../shared/toolKind'
 import { commitIfContextCurrent } from '@/stores/auth'
 
 interface ParticipantsState {
@@ -14,7 +16,7 @@ interface ParticipantsState {
    *  round-trip, then swaps. Used by the 60s background refresher so a
    *  regenerated avatar or a status nudge picks up without a blank flash. */
   refresh: () => Promise<void>
-  applyStatus: (id: string, status: Status, statusUpdatedAt?: string) => void
+  applyStatus: (id: string, status: Status, statusUpdatedAt?: string, tool?: ToolKind | null) => void
   expireStaleStatuses: () => void
 }
 
@@ -43,8 +45,10 @@ function normalizeStatus(status: Status, updatedAt?: string): Status {
 async function fetchInto(set: (partial: Partial<ParticipantsState>) => void): Promise<void> {
   try {
     await commitIfContextCurrent(() => api.getParticipants(), (list) => {
+      const before = useParticipants.getState().byId
       const byId: Record<string, Participant> = {}
-      for (const p of list) byId[p.id] = fromApi(p)
+      // Only status events say which tool an agent runs.
+      for (const p of list) byId[p.id] = { ...fromApi(p), tool: before[p.id]?.tool }
       set({ byId, loaded: true })
     })
   } catch (err) {
@@ -61,6 +65,11 @@ function fromApi(p: ApiParticipant): Participant {
     initial: p.initial,
     avatarBg: p.avatarBg,
     avatarUrl: p.avatarUrl ?? null,
+    portraitUrl: p.portraitUrl,
+    // A server from before mascots sends no `avatarKind`. Keep it missing:
+    // that is how the avatar field tells such a server (agents/model.ts).
+    avatarKind: p.avatarKind,
+    mascot: p.mascot ?? null,
     status: normalizeStatus(p.status, p.statusUpdatedAt),
     statusUpdatedAt: coerceStatusUpdatedAt(p.statusUpdatedAt),
     bio: p.bio ?? undefined,
@@ -94,7 +103,7 @@ export const useParticipants = create<ParticipantsState>((set) => ({
     // periodic background ticker; we don't want avatars to flicker.
     await fetchInto(set)
   },
-  applyStatus(id, status, updatedAt) {
+  applyStatus(id, status, updatedAt, tool) {
     set((s) => {
       const cur = s.byId[id]
       if (!cur) return {}
@@ -106,6 +115,8 @@ export const useParticipants = create<ParticipantsState>((set) => ({
             ...cur,
             status: normalizeStatus(status, statusUpdatedAt),
             statusUpdatedAt,
+            // A renewal that names no tool keeps the one on screen.
+            tool: status !== 'working' ? null : tool === undefined && cur.status === 'working' ? cur.tool : tool,
           },
         },
       }
@@ -146,17 +157,23 @@ export function bootParticipants() {
       // that fired while we were disconnected is gone. Refetch the
       // roster to backfill those misses. Cheap (single JSON GET) and
       // covers the only failure mode where avatar updates silently
-      // stick at stale.
+      // stick at stale. The roster does not say which tool an agent runs, so
+      // that is not known again before the agent's status is renewed.
+      useParticipants.setState((s) => ({
+        byId: Object.fromEntries(Object.entries(s.byId).map(([id, p]) => [id, p.tool ? { ...p, tool: null } : p])),
+      }))
       void useParticipants.getState().refresh()
+      // Pictures that failed while the server was away get their retries again.
+      wakeAvatarImgs()
     } else if (e.type === 'participants.status') {
-      useParticipants.getState().applyStatus(e.participantId, e.status, e.statusUpdatedAt)
+      useParticipants.getState().applyStatus(e.participantId, e.status, e.statusUpdatedAt, e.tool)
     } else if (e.type === 'participants.avatar') {
-      // Patch the participant row's avatarUrl in place so the new
-      // remote URL flows down without a full refetch.
+      // Patch the participant row in place so the new avatar flows down
+      // without a full refetch.
       useParticipants.setState((s) => {
         const cur = s.byId[e.participantId]
         if (!cur) return {}
-        return { byId: { ...s.byId, [e.participantId]: { ...cur, avatarUrl: e.avatarUrl } } }
+        return { byId: { ...s.byId, [e.participantId]: { ...cur, avatarUrl: e.avatarUrl, portraitUrl: e.portraitUrl, avatarKind: e.avatarKind ?? cur.avatarKind, mascot: e.mascot ?? cur.mascot } } }
       })
     } else if (e.type === 'participants.added') {
       // The socket carries every workspace this user belongs to, so a member of
@@ -183,6 +200,9 @@ export function bootParticipants() {
             initial: p.initial,
             avatarBg: p.avatarBg,
             avatarUrl: p.avatarUrl ?? null,
+            portraitUrl: p.portraitUrl,
+            avatarKind: p.avatarKind,
+            mascot: p.mascot ?? null,
             status: normalizeStatus(p.status, p.statusUpdatedAt ?? undefined),
             statusUpdatedAt: coerceStatusUpdatedAt(p.statusUpdatedAt ?? undefined),
           },

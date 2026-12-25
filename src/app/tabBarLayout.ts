@@ -11,11 +11,14 @@ import type { RailSection } from './railLayout'
 /** Key in the per-user preferences blob (`GET/PUT /me/preferences`). */
 export const TAB_BAR_PREF_KEY = 'tabBarLayout'
 
-/** From this width on, a screen is an unfolded foldable or a tablet. */
-export const WIDE_TAB_BAR_QUERY = '(min-width: 600px)'
+/** From this size on, a screen is an unfolded foldable or a tablet: Android's `sw600dp`. */
+export const TABLET_MIN = 600
 
-/** How many tabs a screen shows, Chats included. */
-export const tabBarLimit = (wide: boolean): number => (wide ? 6 : 4)
+export const WIDE_TAB_BAR_QUERY = `(min-width: ${TABLET_MIN}px)`
+
+/** How many tabs a screen shows, Chats included. A split screen's bar lies
+ *  under the chat list (`column`), which is narrower than a phone. */
+export const tabBarLimit = (wide: boolean, column = false): number => (column ? 3 : wide ? 6 : 4)
 
 export interface TabBarLayout {
   /** The tabs after Chats. A section this viewer or this build cannot show
@@ -143,4 +146,25 @@ export function barDrop(view: TabBarView, layout: TabBarLayout, dragged: RailSec
     before: next?.section ?? overflow.find((s) => s !== dragged) ?? null,
     line: next ? next.start : others[others.length - 1].end,
   }
+}
+
+/** How far above the bar a drop still lands on it. */
+export const BAR_REACH = 24
+
+/** Where the More sheet, the bar and its tabs are on screen, measured when a drag lifts. */
+export interface DragBounds {
+  sheet: { left: number; right: number; top: number }
+  bar: { left: number; top: number }
+  spans: readonly TabSpan[]
+}
+
+/**
+ * What letting go at (`x`, `y`) does with the dragged section. From
+ * `BAR_REACH` above the bar down, it drops on the bar. Higher up, a tab let go
+ * over the sheet leaves the bar, and any other section stays where it was.
+ */
+export function dropAt(view: TabBarView, layout: TabBarLayout, dragged: RailSection, bounds: DragBounds, x: number, y: number): TabDrop | null {
+  if (y >= bounds.bar.top - BAR_REACH) return barDrop(view, layout, dragged, bounds.spans, x)
+  const inSheet = x >= bounds.sheet.left && x <= bounds.sheet.right && y >= bounds.sheet.top
+  return inSheet && splitTabBar(view, layout).tabs.includes(dragged) ? { kind: 'remove' } : null
 }

@@ -46,6 +46,7 @@ import { getTriageEconomics, getWakeEconomics } from '../agents/observability.js
 import { resolveKanbanAssigneeChange, wakeKanbanAgents } from '../agents/kanban-wake.js'
 import { isBoardDueOn } from '../agents/board-due-date.js'
 import { AgentCreationError, createAgentRecord } from '../agents/create.js'
+import { avatarSent, dressAgent, pictureSql, portraitSql } from '../agents/mascot.js'
 import { BUSY_STATUS_LEASE_MS } from '../status.js'
 import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto'
 import {
@@ -87,6 +88,7 @@ import {
   findIdempotentCreate, IdempotencyConflictError,
   parseRequestId, requestHash,
 } from '../idempotent-create.js'
+import { isAvatarKind, readMascot, type AvatarKind, type Mascot } from '../../../shared/mascot.js'
 import { mentionPattern } from '../../../shared/mentions.js'
 import { isValidCodingTimeoutSec } from '../../../shared/coding.js'
 import { normalizeAttachments, type AttachmentDescriptor } from '../../../shared/attachments.js'
@@ -2778,7 +2780,8 @@ api.get('/participants', async (req, res) => {
   )
   const { rows } = await pool.query<{
     id: string; kind: 'agent' | 'human'; name: string; role: string | null
-    initial: string; avatarBg: string; avatarUrl: string | null
+    initial: string; avatarBg: string; avatarUrl: string | null; portraitUrl: string | null
+    avatarKind: AvatarKind | null; mascot: Mascot | null
     status: string; statusUpdatedAt: string | null
     bio: string | null; tools: string[] | null
     systemPrompt: string | null; model: string | null
@@ -2788,7 +2791,9 @@ api.get('/participants', async (req, res) => {
     engineInherit: boolean | null
   }>(
     `SELECT p.id, p.kind, p.name, p.role, p.initial,
-            p.avatar_bg AS "avatarBg", p.avatar_url AS "avatarUrl",
+            p.avatar_bg AS "avatarBg", ${pictureSql('p')} AS "avatarUrl",
+            ${portraitSql('p')} AS "portraitUrl",
+            CASE WHEN p.kind = 'agent' THEN p.avatar_kind END AS "avatarKind", p.mascot,
             p.status, p.status_updated_at AS "statusUpdatedAt",
             p.bio, p.tools, p.system_prompt AS "systemPrompt", p.model,
             p.computer_id AS "computerId", p.engine, p.fast_model AS "fastModel", p.provider_profile AS "providerProfile", p.native_fast_mode AS "nativeFastMode",
@@ -3227,6 +3232,7 @@ interface AgentBody {
   id?: unknown; name?: unknown; role?: unknown
   systemPrompt?: unknown; bio?: unknown
   initial?: unknown; avatarBg?: unknown; avatarUrl?: unknown
+  avatarKind?: unknown; mascot?: unknown
   model?: unknown; fastModel?: unknown; nativeFastMode?: unknown
   tools?: unknown
 }
@@ -3236,6 +3242,8 @@ function readAgentBody(b: AgentBody): {
   initial?: string; avatarBg?: string
   /** undefined = leave alone, null = explicit clear, string = set */
   avatarUrl?: string | null
+  avatarKind?: AvatarKind
+  mascot?: Mascot
   /** undefined = leave alone, null = explicit clear → use system default, string = override */
   model?: string | null
   /** small-brain model override; same semantics as `model` */
@@ -3257,6 +3265,14 @@ function readAgentBody(b: AgentBody): {
   if (typeof b.avatarBg === 'string')     out.avatarBg = b.avatarBg.trim()
   if (b.avatarUrl === null)               out.avatarUrl = null
   else if (typeof b.avatarUrl === 'string') out.avatarUrl = b.avatarUrl.trim()
+  if (b.avatarKind !== undefined) {
+    if (!isAvatarKind(b.avatarKind)) throw new HttpError(400, "avatarKind must be 'mascot' or 'portrait'")
+    out.avatarKind = b.avatarKind
+  }
+  if (b.mascot !== undefined) {
+    out.mascot = readMascot(b.mascot)
+    if (!out.mascot) throw new HttpError(400, 'mascot needs a color, a list of props, and a weather or null')
+  }
   try {
     const model = parseModelId(b.model)
     const fastModel = parseModelId(b.fastModel)
@@ -3268,6 +3284,20 @@ function readAgentBody(b: AgentBody): {
   }
   if (Array.isArray(b.tools))             out.tools = b.tools.map((x) => String(x))
   return out as ReturnType<typeof readAgentBody>
+}
+
+interface SavedAvatar { avatar_url: string | null; avatar_kind: AvatarKind; mascot: Mascot | null }
+
+/** Tells the other screens of the avatar an agent has now. */
+async function announceAvatar(client: PoolClient, companyId: string, participantId: string, saved: SavedAvatar): Promise<void> {
+  await enqueueBroadcast(client, CH_STATUS, {
+    type: 'participants.avatar',
+    participantId,
+    ...avatarSent(saved),
+    avatarKind: saved.avatar_kind,
+    mascot: saved.mascot,
+    companyId,
+  })
 }
 
 api.post('/agents', async (req, res) => {
@@ -3324,6 +3354,29 @@ api.post('/agents', async (req, res) => {
   // Re-bind data.id for the rest of the handler so subsequent code
   // (workspace seeding, all-hands join, response payload) sees it.
   data.id = agentId
+  // A repeated request finds the agent made, but may bring an avatar that was
+  // picked after the first one.
+  let wantsPortrait = false
+  if (creation.created || data.mascot) {
+    try {
+      const before = await dressAgent({ companyId: tenant, agentId, avatarKind: data.avatarKind, mascot: data.mascot })
+      wantsPortrait = data.avatarKind === 'portrait' && before !== 'portrait'
+    } catch (e) { console.warn('[agents] the avatar of the request was not saved', e) }
+  }
+  // A repeated request adds nobody to the roster, so nothing else tells the
+  // other screens of the avatar it brought.
+  if (!creation.created && data.mascot) {
+    try {
+      await withOutboxTransaction(async (client) => {
+        const { rows: [saved] } = await client.query<SavedAvatar>(
+          `SELECT avatar_url, avatar_kind, mascot FROM participants WHERE id = $1 AND company_id = $2`,
+          [agentId, tenant],
+        )
+        if (!saved) return
+        await announceAvatar(client, tenant, agentId, saved)
+      })
+    } catch (e) { console.warn('[agents] the avatar of the request was not announced', e) }
+  }
   const { invalidatePersonaCache } = await import('../agents/personas.js')
   invalidatePersonaCache()
 
@@ -3379,11 +3432,10 @@ api.post('/agents', async (req, res) => {
     console.warn('[agents] auto-create direct convo failed', e)
   }
 
-  // Fire-and-forget portrait generation. The agent appears immediately
-  // with their initial-letter avatar; the real portrait shows up on the
-  // next /participants poll once the image is ready. We deliberately
-  // don't block the 201 response since image gen can take several seconds.
-  if (creation.created) {
+  // Fire-and-forget portrait generation, for whoever wants a portrait. The
+  // agent shows its mascot until the image is ready. We deliberately don't
+  // block the 201 response since image gen can take several seconds.
+  if (wantsPortrait) {
     const newAgentId = data.id
     void generateAndPersistAvatar({ agentId: newAgentId, tenant })
       .then(() => console.log(`[agents] auto-portrait ready for ${newAgentId}`))
@@ -3421,16 +3473,23 @@ api.put('/agents/:id', async (req, res) => {
   if (data.initial !== undefined)      push('initial', data.initial)
   if (data.avatarBg !== undefined)     push('avatar_bg', data.avatarBg)
   if (data.avatarUrl !== undefined)    push('avatar_url', data.avatarUrl)   // null clears it
+  if (data.avatarKind !== undefined)   push('avatar_kind', data.avatarKind)
+  if (data.mascot !== undefined)       push('mascot', JSON.stringify(data.mascot))
   if (data.model !== undefined)        push('model', data.model)             // null clears it (use default)
   if (data.fastModel !== undefined)    push('fast_model', data.fastModel)    // small-brain model; null clears
   if (data.nativeFastMode !== undefined) push('native_fast_mode', data.nativeFastMode)
   if (data.tools !== undefined)        push('tools', JSON.stringify(data.tools))
   if (sets.length === 0) { res.status(400).json({ error: 'nothing to update' }); return }
   params.push(id, tenant)
-  await pool.query(
-    `UPDATE participants SET ${sets.join(', ')} WHERE id = $${params.length - 1} AND company_id = $${params.length}`,
-    params,
-  )
+  await withOutboxTransaction(async (client) => {
+    const { rows: [saved] } = await client.query<SavedAvatar>(
+      `UPDATE participants SET ${sets.join(', ')} WHERE id = $${params.length - 1} AND company_id = $${params.length}
+       RETURNING avatar_url, avatar_kind, mascot`,
+      params,
+    )
+    if (!saved || (data.avatarUrl === undefined && !data.avatarKind && !data.mascot)) return
+    await announceAvatar(client, tenant, id, saved)
+  })
   const { invalidatePersonaCache } = await import('../agents/personas.js')
   invalidatePersonaCache(id)
   res.json({ ok: true })
@@ -3541,16 +3600,22 @@ api.delete('/agents/:id', async (req, res) => {
  * Used by both the explicit /agents/:id/avatar/generate endpoint AND the
  * fire-and-forget auto-trigger after POST /agents. Throws on any failure
  * — caller decides whether to surface as 502 or just log.
+ *
+ * With `show` the agent shows the portrait from then on, unless somebody
+ * changed its avatar while it was drawn. A hire and the agent editor draw one
+ * without it.
  */
 export async function generateAndPersistAvatar(args: {
   agentId: string
   tenant: string
+  show?: boolean
 }): Promise<{ url: string }> {
-  const { agentId: id, tenant } = args
+  const { agentId: id, tenant, show = false } = args
   const { rows } = await pool.query<{
     name: string; role: string | null; system_prompt: string | null; kind: string
+    avatar_kind: AvatarKind; mascot: Mascot | null
   }>(
-    `SELECT name, role, system_prompt, kind FROM participants WHERE id = $1 AND company_id = $2`,
+    `SELECT name, role, system_prompt, kind, avatar_kind, mascot FROM participants WHERE id = $1 AND company_id = $2`,
     [id, tenant],
   )
   const a = rows[0]
@@ -3645,14 +3710,20 @@ export async function generateAndPersistAvatar(args: {
   const key = `avatars/avatar-${id}-${randomUUID().slice(0, 8)}.png`
   const url = await storage.put(key, imageBuf, 'image/png')
   await withOutboxTransaction(async (client) => {
-    await client.query(
-      `UPDATE participants SET avatar_url = $2 WHERE id = $1 AND company_id = $3`,
-      [id, url, tenant],
+    const { rows: [shown] } = await client.query<{ avatar_kind: AvatarKind }>(
+      `UPDATE participants
+          SET avatar_url = $2,
+              avatar_kind = CASE WHEN $4 AND avatar_kind = $5 AND mascot IS NOT DISTINCT FROM $6::jsonb THEN 'portrait' ELSE avatar_kind END
+        WHERE id = $1 AND company_id = $3
+        RETURNING avatar_kind`,
+      [id, url, tenant, show, a.avatar_kind, a.mascot && JSON.stringify(a.mascot)],
     )
+    if (!shown) throw new HttpError(404, 'not found')
     await enqueueBroadcast(client, CH_STATUS, {
       type: 'participants.avatar',
       participantId: id,
-      avatarUrl: url,
+      ...avatarSent({ avatar_kind: shown.avatar_kind, avatar_url: url }),
+      avatarKind: shown.avatar_kind,
       companyId: tenant,
     })
   })
@@ -3667,7 +3738,8 @@ api.post('/agents/:id/avatar/generate', async (req, res) => {
   // bill / consume the per-tenant image quota.
   const { companyId: tenant } = await requireCompanyRole(req)
   try {
-    const { url } = await generateAndPersistAvatar({ agentId: req.params.id, tenant })
+    // An app that does not say is from before mascots, when every new portrait showed.
+    const { url } = await generateAndPersistAvatar({ agentId: req.params.id, tenant, show: req.body?.show !== false })
     res.json({ url })
   } catch (e) {
     if (e instanceof HttpError) { res.status(e.status).json({ error: e.message }); return }
@@ -5697,7 +5769,8 @@ api.get('/search', async (req, res) => {
   const M_LIMIT = 15
 
   const participantsP = pool.query(
-    `SELECT id, kind, name, role, initial, avatar_bg AS "avatarBg", avatar_url AS "avatarUrl",
+    `SELECT id, kind, name, role, initial, avatar_bg AS "avatarBg", ${pictureSql('participants')} AS "avatarUrl",
+            CASE WHEN kind = 'agent' THEN avatar_kind END AS "avatarKind", mascot,
             status, bio
        FROM participants
       WHERE company_id = $1
@@ -6096,7 +6169,7 @@ api.get('/agents/observability/runs', async (req, res) => {
         r.agent_id AS "agentId",
         COALESCE(p.name, r.agent_id) AS "agentName",
         p.role AS "agentRole",
-        p.avatar_url AS "agentAvatarUrl",
+        ${pictureSql('p')} AS "agentAvatarUrl",
         r.company_id AS "companyId",
         CASE
           WHEN r.status = 'running' AND r.updated_at < NOW() - INTERVAL '${STALLED_INTERVAL}' THEN 'stalled'
